@@ -11,6 +11,7 @@ import slf4d;
 import requests;
 
 import provision;
+import app.machine_provisioning : provisionLocalMachine;
 
 import constants;
 
@@ -97,8 +98,7 @@ ProvisioningData initializeADI(string configurationPath) {
     if (!adi.isMachineProvisioned(-2)) {
         log.info("Provisioning device...");
 
-        ProvisioningSession provisioningSession = new ProvisioningSession(adi, device);
-        provisioningSession.provision(-2);
+        provisionLocalMachine(adi, device, cast(ulong)-2);
         log.info("Device provisioned successfully.");
     }
     log.debug_("Provisioning OK.");

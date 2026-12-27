@@ -42,6 +42,7 @@ import sideload.sign;
 import argparse;
 
 import app;
+import app.machine_provisioning : LocalProvisionFailure, testLocalProvisioning;
 import utils;
 
 version = X509;
@@ -234,6 +235,11 @@ struct CheckNetworkCommand {
     }
 }
 
+@(Command("test-provisioning").Description("Run synthetic provisioning parser tests with no network."))
+struct TestProvisioningCommand {
+    int opCall() { return testLocalProvisioning(); }
+}
+
 @(Command("version").Description("Print the version."))
 struct VersionCommand {
     int opCall() {
@@ -257,9 +263,15 @@ int entryPoint(Commands commands)
         return commands.cmd.match!(
                 (InstallCommand cmd) => cmd(),
                 (CheckNetworkCommand cmd) => cmd(),
+                (TestProvisioningCommand cmd) => cmd(),
                 (VersionCommand cmd) => cmd(),
                 (UsbListCommand cmd) => cmd(),
         );
+    }
+    catch (LocalProvisionFailure ex)
+    {
+        writeln("LOCAL_ERROR|Provisioning.", ex.diagnostic); stdout.flush();
+        return 1;
     }
     catch (Exception ex)
     {
@@ -277,7 +289,7 @@ struct Commands
     uint threadCount = uint.max;
 
     @SubCommands
-    SumType!(InstallCommand, CheckNetworkCommand, VersionCommand, UsbListCommand) cmd;
+    SumType!(InstallCommand, CheckNetworkCommand, TestProvisioningCommand, VersionCommand, UsbListCommand) cmd;
 }
 
 mixin CLI!Commands.main!entryPoint;

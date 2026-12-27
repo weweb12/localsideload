@@ -6,6 +6,7 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: dlang-community/setup-dlang@v1
@@ -14,22 +15,22 @@ jobs:
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
-      - name: Build supported OpenSSL native runtime
-        shell: pwsh
-        run: vcpkg install openssl:x64-windows
-      - name: Frontend and policy tests
+      - name: Offline frontend and security checks
         shell: powershell
         run: |
           .\tests\Test-Frontend.ps1
+          .\app\Diagnose-Provisioning.ps1 -SelfTest
           ldc2 -unittest -main -of=policy-test.exe engine/requests/source/requests/local_policy.d
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           .\policy-test.exe
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-      - name: Compile signing engine and bundle
+      - name: Rebuild native engine and run synthetic provisioning tests
         shell: powershell
-        run: .\build\Build-Windows.ps1 -OpenSslBin "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows\bin" -Package
+        run: .\build\Build-ProvisioningRevision.ps1
       - uses: actions/upload-artifact@v4
         with:
-          name: LocalSideload-Windows-x64
-          path: LocalSideload-Windows-x64.zip
+          name: LocalSideload-native-provisioning-revision
+          path: .build-cache/provisioning-revision/
+          include-hidden-files: true
           if-no-files-found: error
+          retention-days: 2

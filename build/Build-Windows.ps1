@@ -47,7 +47,7 @@ Copy-Item (Join-Path $source 'bin\sideloader.exe') (Join-Path $runtime 'sideload
 Push-Location $runtime
 try{
  $version=& .\sideloader.exe version
- if($LASTEXITCODE -ne 0 -or ($version -join "`n") -notmatch 'LocalSideload-0.2.0-hardened'){throw 'Patched engine smoke test failed.'}
+ if($LASTEXITCODE -ne 0 -or ($version -join "`n") -notmatch 'LocalSideload-0.2.4-hardened'){throw 'Patched engine smoke test failed.'}
 }finally{Pop-Location}
 Get-ChildItem $runtime -File | Get-FileHash -Algorithm SHA256 | Select-Object Hash,@{n='File';e={Split-Path $_.Path -Leaf}}|ConvertTo-Json|Set-Content (Join-Path $root 'runtime-manifest.json') -Encoding UTF8
 if($Package){

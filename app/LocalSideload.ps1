@@ -26,7 +26,7 @@ public class LocalRunner {
   if(!String.IsNullOrEmpty(team)) info.EnvironmentVariables["LOCAL_SIDELOAD_EXPECTED_TEAM"]=team;
   if(!String.IsNullOrEmpty(bundle)) info.EnvironmentVariables["LOCAL_SIDELOAD_EXPECTED_BUNDLE"]=bundle;
   Process = new Process(); Process.StartInfo=info;
-  Process.OutputDataReceived += (s,e)=>{if(e.Data!=null && (e.Data.StartsWith("LOCAL_USB|") || e.Data.StartsWith("LOCAL_INPUT|") || e.Data.StartsWith("LOCAL_PROGRESS|") || e.Data.StartsWith("LOCAL_RESULT|") || e.Data.StartsWith("LOCAL_ERROR|") || e.Data.StartsWith("LOCAL_TLS|") || e.Data=="LocalSideload-0.2.0-hardened")) Lines.Enqueue(e.Data);};
+  Process.OutputDataReceived += (s,e)=>{if(e.Data!=null && (e.Data.StartsWith("LOCAL_USB|") || e.Data.StartsWith("LOCAL_INPUT|") || e.Data.StartsWith("LOCAL_PROGRESS|") || e.Data.StartsWith("LOCAL_RESULT|") || e.Data.StartsWith("LOCAL_ERROR|") || e.Data.StartsWith("LOCAL_TLS|") || e.Data=="LocalSideload-0.2.4-hardened")) Lines.Enqueue(e.Data);};
   Process.ErrorDataReceived += (s,e)=>{}; // never persist sensitive upstream output
   Process.Start(); Process.BeginOutputReadLine(); Process.BeginErrorReadLine();
   ThreadPool.QueueUserWorkItem(_=>{try{Process.WaitForExit();ExitCode=Process.ExitCode;}finally{Done=true;}});
@@ -116,7 +116,7 @@ function Save-Records{
  Move-Item -LiteralPath $tmp -Destination $stateFile -Force
 }
 $form=New-Object Windows.Forms.Form
-$form.Text='LocalSideload 0.2.3 | Windows to iPhone';$form.Size=New-Object Drawing.Size(850,650);$form.MinimumSize=New-Object Drawing.Size(850,650);$form.StartPosition='CenterScreen';$form.BackColor=[Drawing.Color]::FromArgb(18,25,38);$form.ForeColor=[Drawing.Color]::White;$form.Font=New-Object Drawing.Font('Segoe UI',11)
+$form.Text='LocalSideload 0.2.4 | Windows to iPhone';$form.Size=New-Object Drawing.Size(850,650);$form.MinimumSize=New-Object Drawing.Size(850,650);$form.StartPosition='CenterScreen';$form.BackColor=[Drawing.Color]::FromArgb(18,25,38);$form.ForeColor=[Drawing.Color]::White;$form.Font=New-Object Drawing.Font('Segoe UI',11)
 function Label($text,$x,$y,$w,$h){$c=New-Object Windows.Forms.Label;$c.Text=$text;$c.SetBounds($x,$y,$w,$h);$form.Controls.Add($c);$c}
 function Button($text,$x,$y,$w,$h){$c=New-Object Windows.Forms.Button;$c.Text=$text;$c.SetBounds($x,$y,$w,$h);$c.FlatStyle='Flat';$c.BackColor=[Drawing.Color]::FromArgb(37,99,235);$c.ForeColor=[Drawing.Color]::White;$form.Controls.Add($c);$c}
 $title=Label 'LocalSideload' 24 18 790 38;$title.Font=New-Object Drawing.Font('Segoe UI Semibold',23)
@@ -230,7 +230,7 @@ $timer.Add_Tick({
  $r=$script:runner;if(!$r){return}
  $line=''
  while($r.Lines.TryDequeue([ref]$line)){
-  if($line -eq 'LocalSideload-0.2.0-hardened'){$script:verified=$true}
+  if($line -eq 'LocalSideload-0.2.4-hardened'){$script:verified=$true}
   elseif($line -match '^LOCAL_TLS\|([0-9]{3})$'){if($script:operation -eq 'network'){$script:tlsHttp=$Matches[1]}}
   elseif($line.StartsWith('LOCAL_USB|')){[void]$list.Items.Add($line.Substring(10))}
   elseif($line.StartsWith('LOCAL_INPUT|')){
@@ -238,7 +238,7 @@ $timer.Add_Tick({
    try{$answer=Ask-Secret $line.Substring(12);if($answer){$r.Send($answer);$answer=$null}else{$r.Cancel()}}finally{$timer.Start()}
   }
   elseif($line.StartsWith('LOCAL_PROGRESS|')){$p=$line.Split('|',3);$progress.Value=[Math]::Max(0,[Math]::Min(100,[int]$p[1]));$status.Text=$p[2]}
-  elseif($line.StartsWith('LOCAL_ERROR|')){$script:lastError=($line.Substring(12) -replace '[^A-Za-z0-9_.]','')}
+  elseif($line.StartsWith('LOCAL_ERROR|')){$script:lastError=($line.Substring(12) -replace '[^A-Za-z0-9_.-]','')}
   elseif($line.StartsWith('LOCAL_RESULT|')){$script:result=$line.Split('|')}
  }
  if(!$r.Done){return}
