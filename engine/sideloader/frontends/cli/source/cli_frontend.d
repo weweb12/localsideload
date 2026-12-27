@@ -100,6 +100,19 @@ string readPasswordLine(string prompt) {
     }
 }
 
+// .NET Framework may emit a UTF-8 preamble when the redirected stdin
+// writer auto-flushes during Process.Start. Consume it only on this fixed,
+// non-secret handshake, before any provisioning request or credentials.
+bool confirmLocalInputPipe() {
+    enum handshake = "LocalSideload-input-v1";
+    writeln("LOCAL_INPUT|handshake"); stdout.flush();
+    string response = readln().chomp();
+    if (response == handshake || response == "\uFEFF" ~ handshake)
+        return true;
+    writeln("LOCAL_ERROR|InputHandshakeFailed"); stdout.flush();
+    return false;
+}
+
 DeveloperSession login(Device device, ADI adi, bool interactive) {
     auto log = getLogger();
 
@@ -240,6 +253,24 @@ struct TestProvisioningCommand {
     int opCall() { return testLocalProvisioning(); }
 }
 
+@(Command("test-input").Description("Test the local input pipe using synthetic values only."))
+struct TestInputCommand {
+    int opCall() {
+        if (!confirmLocalInputPipe()) return 2;
+        writeln("LOCAL_INPUT|account"); stdout.flush();
+        if (readln().chomp() != "fixture-only") return 3;
+        writeln("LOCAL_INPUT|password"); stdout.flush();
+        if (readln().chomp() != "fixture-\u00E9") return 4;
+        writeln("LOCAL_INPUT|2fa"); stdout.flush();
+        if (readln().chomp() != "123456") return 5;
+        writeln("raw synthetic stdout - not for GUI");
+        stderr.writeln("raw synthetic stderr - not for GUI");
+        writeln("LOCAL_RESULT|TESTTEAM|org.test.app.TESTTEAM|testdevice");
+        stdout.flush();
+        return 0;
+    }
+}
+
 @(Command("version").Description("Print the version."))
 struct VersionCommand {
     int opCall() {
@@ -264,6 +295,7 @@ int entryPoint(Commands commands)
                 (InstallCommand cmd) => cmd(),
                 (CheckNetworkCommand cmd) => cmd(),
                 (TestProvisioningCommand cmd) => cmd(),
+                (TestInputCommand cmd) => cmd(),
                 (VersionCommand cmd) => cmd(),
                 (UsbListCommand cmd) => cmd(),
         );
@@ -289,7 +321,7 @@ struct Commands
     uint threadCount = uint.max;
 
     @SubCommands
-    SumType!(InstallCommand, CheckNetworkCommand, TestProvisioningCommand, VersionCommand, UsbListCommand) cmd;
+    SumType!(InstallCommand, CheckNetworkCommand, TestProvisioningCommand, TestInputCommand, VersionCommand, UsbListCommand) cmd;
 }
 
 mixin CLI!Commands.main!entryPoint;

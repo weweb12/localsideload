@@ -9,6 +9,7 @@ import std.algorithm.iteration : filter;
 import std.array : array;
 import std.exception : enforce;
 import std.stdio : writeln, stdout;
+import std.process : environment;
 
 import imobiledevice;
 
@@ -33,6 +34,10 @@ struct InstallCommand
 
     int opCall()
     {
+        // The GUI proves the redirected pipe works (using no account data)
+        // before downloading libraries or talking to Apple. CLI use is unchanged.
+        if (interactive && environment.get("LOCAL_SIDELOAD_GUI_PIPE", "") == "1"
+            && !confirmLocalInputPipe()) return 1;
         Application app = openApp(appPath);
         scope(exit) app.cleanup();
 

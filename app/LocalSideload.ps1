@@ -19,6 +19,7 @@ public class LocalRunner {
   info.EnvironmentVariables["LOCAL_SIDELOAD_CA"]=ca;
   info.EnvironmentVariables["SSL_CERT_FILE"]=ca;
   info.EnvironmentVariables["SIDELOADER_CONFIG_DIR"]=config;
+  info.EnvironmentVariables["LOCAL_SIDELOAD_GUI_PIPE"]="1";
   info.EnvironmentVariables.Remove("LOCAL_SIDELOAD_EXPECTED_TEAM");
   info.EnvironmentVariables.Remove("LOCAL_SIDELOAD_EXPECTED_BUNDLE");
   info.EnvironmentVariables.Remove("SSLKEYLOGFILE");
@@ -34,7 +35,8 @@ public class LocalRunner {
  }
  // Write the exact UTF-8 bytes expected by D's readln on every Windows
  // code page. Do not let .NET Framework's console-derived StreamWriter
- // insert an encoding preamble (BOM) or transform account/password bytes.
+ // transform account/password bytes. Process.Start itself may already
+ // have flushed a UTF-8 BOM; the engine consumes it in a harmless handshake.
  public void Send(string value) {
   if(String.IsNullOrEmpty(value) || value.IndexOfAny(new[]{'\r','\n','\0'}) >= 0)
    throw new ArgumentException("Invalid single-line input.");
@@ -45,6 +47,7 @@ public class LocalRunner {
    input.Flush();
   } finally {Array.Clear(bytes,0,bytes.Length);}
  }
+ public void SendHandshake(){Send("LocalSideload-input-v1");}
  public void Cancel(){try{if(!Process.HasExited)Process.Kill();}catch{}}
 }
 '@
@@ -248,7 +251,11 @@ $timer.Add_Tick({
   elseif($line.StartsWith('LOCAL_USB|')){[void]$list.Items.Add($line.Substring(10))}
   elseif($line.StartsWith('LOCAL_INPUT|')){
    $timer.Stop()
-   try{$answer=Ask-Secret $line.Substring(12);if($answer){$r.Send($answer)}else{$r.Cancel()}}
+   try{
+    if($script:operation -ne 'install'){throw 'Unexpected input request.'}
+    if($line -eq 'LOCAL_INPUT|handshake'){$r.SendHandshake()}
+    else{$answer=Ask-Secret $line.Substring(12);if($answer){$r.Send($answer)}else{$r.Cancel()}}
+   }
    catch{$r.Cancel();$status.Text='Could not send authentication input. Operation cancelled.'}
    finally{$answer=$null;$timer.Start()}
   }

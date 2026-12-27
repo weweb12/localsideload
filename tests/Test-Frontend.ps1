@@ -1,3 +1,4 @@
+param([string]$NativeEngine = '')
 $ErrorActionPreference='Stop'
 $root=Split-Path $PSScriptRoot -Parent
 foreach($file in Get-ChildItem $root -Filter *.ps1 -Recurse){
@@ -33,6 +34,14 @@ try{
  }
  # Test a real console executable rather than Windows PowerShell's own
  # redirected console semantics. No real credentials or network requests.
+ $session=$null
+ $arguments=''
+ if($NativeEngine){
+  $fixture=(Resolve-Path -LiteralPath $NativeEngine).Path
+  $working=Split-Path $fixture -Parent
+  $arguments='test-input'
+ }else{
+ $working=$dir
  $fixture=Join-Path $dir 'mock-engine.exe'
  $fixtureSource=Join-Path $dir 'mock-engine.cs'
  @'
@@ -41,19 +50,36 @@ using System.IO;
 using System.Text;
 public static class MockEngine {
  // Inspect the actual wire bytes, including first-line BOM and CRLF.
- static bool Match(Stream input,string expected) {
+ static bool Mismatch(int offset,int actual) {
+  // Synthetic fixture only. Report byte position and value, never real data.
+  Console.WriteLine("LOCAL_ERROR|FixtureMismatch."+offset+"."+actual); Console.Out.Flush();
+  return false;
+ }
+ static bool Match(Stream input,string expected,bool handshake=false) {
   byte[] bytes = new UTF8Encoding(false,true).GetBytes(expected+"\r\n");
-  foreach(byte b in bytes) if(input.ReadByte()!=b) return false;
+  int first = input.ReadByte();
+  // The harmless first line is the ONLY line permitted to have a UTF-8 BOM.
+  if(handshake && first==0xEF) {
+   int second=input.ReadByte(); if(second!=0xBB) return Mismatch(1,second);
+   int third=input.ReadByte(); if(third!=0xBF) return Mismatch(2,third);
+   first=input.ReadByte();
+  }
+  if(first!=bytes[0]) return Mismatch(0,first);
+  for(int i=1;i<bytes.Length;i++) {
+   int actual=input.ReadByte(); if(actual!=bytes[i]) return Mismatch(i,actual);
+  }
   return true;
  }
  public static int Main() {
   var input=Console.OpenStandardInput();
+  Console.WriteLine("LOCAL_INPUT|handshake"); Console.Out.Flush();
+  if (!Match(input,"LocalSideload-input-v1",true)) return 2;
   Console.WriteLine("LOCAL_INPUT|account"); Console.Out.Flush();
-  if (!Match(input,"fixture-only")) return 2;
+  if (!Match(input,"fixture-only")) return 3;
   Console.WriteLine("LOCAL_INPUT|password"); Console.Out.Flush();
-  if (!Match(input,"fixture-\u00e9")) return 3;
+  if (!Match(input,"fixture-\u00e9")) return 4;
   Console.WriteLine("LOCAL_INPUT|2fa"); Console.Out.Flush();
-  if (!Match(input,"123456")) return 4;
+  if (!Match(input,"123456")) return 5;
   Console.WriteLine("raw secret-looking log - must not reach UI");
   Console.Error.WriteLine("raw synthetic stderr - must not reach UI");
   Console.WriteLine("LOCAL_RESULT|TESTTEAM|org.test.app.TESTTEAM|testdevice");
@@ -66,20 +92,29 @@ public static class MockEngine {
  if(!(Test-Path -LiteralPath $csc -PathType Leaf)){throw 'Windows .NET Framework C# compiler unavailable.'}
  & $csc /nologo /target:exe ("/out:$fixture") $fixtureSource
  if($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $fixture -PathType Leaf)){throw 'Mock console executable compilation failed.'}
+ }
  $session=New-Object LocalRunner
- $session.Start($fixture,'',$dir,'fixture-ca',$dir,'TESTTEAM','org.test.app.TESTTEAM')
- $deadline=[DateTime]::UtcNow.AddSeconds(10);$line='';$prompts=0;$result=$false
+ $session.Start($fixture,$arguments,$working,'fixture-ca',$dir,'TESTTEAM','org.test.app.TESTTEAM')
+ $deadline=[DateTime]::UtcNow.AddSeconds(15);$line='';$prompts=0;$result=$false
  while([DateTime]::UtcNow -lt $deadline){
   while($session.Lines.TryDequeue([ref]$line)){
-   if($line -eq 'LOCAL_INPUT|account' -and $prompts -eq 0){$prompts++;$session.Send('fixture-only')}
-   elseif($line -eq 'LOCAL_INPUT|password' -and $prompts -eq 1){$prompts++;$session.Send(('fixture-'+[char]0x00E9))}
-   elseif($line -eq 'LOCAL_INPUT|2fa' -and $prompts -eq 2){$prompts++;$session.Send('123456')}
-   elseif($line.StartsWith('LOCAL_RESULT|')){$result=$true}
+   if($line -eq 'LOCAL_INPUT|handshake' -and $prompts -eq 0){$prompts++;$session.SendHandshake()}
+   elseif($line -eq 'LOCAL_INPUT|account' -and $prompts -eq 1){$prompts++;$session.Send('fixture-only')}
+   elseif($line -eq 'LOCAL_INPUT|password' -and $prompts -eq 2){$prompts++;$session.Send(('fixture-'+[char]0x00E9))}
+   elseif($line -eq 'LOCAL_INPUT|2fa' -and $prompts -eq 3){$prompts++;$session.Send('123456')}
+   elseif($line -ceq 'LOCAL_RESULT|TESTTEAM|org.test.app.TESTTEAM|testdevice' -and $prompts -eq 4 -and !$result){$result=$true}
    else{throw "Unexpected output entered GUI: $line"}
   }
   if($session.Done -and $session.Lines.IsEmpty){break}
   Start-Sleep -Milliseconds 20
  }
- if($prompts -ne 3 -or !$result -or !$session.Done -or $session.ExitCode -ne 0){$session.Cancel();throw "Mock engine failed: prompts=$prompts, result=$result, done=$($session.Done), exit=$($session.ExitCode)"}
- Write-Host 'PASS three interactive prompts, exact BOM-free UTF-8 input, output filtering, success marker and exit code'
-}finally{Remove-Item -LiteralPath $dir -Recurse -Force}
+ if($prompts -ne 4 -or !$result -or !$session.Done -or $session.ExitCode -ne 0){$session.Cancel();throw "Input pipe fixture failed: prompts=$prompts, result=$result, done=$($session.Done), exit=$($session.ExitCode)"}
+ $kind=if($NativeEngine){'native engine'}else{'mock console engine'}
+ Write-Host "PASS $kind handshake, three credential prompts, UTF-8, output filtering, result and exit code"
+}finally{
+ if($session){
+  $session.Cancel()
+  if($session.Process){$null=$session.Process.WaitForExit(3000)}
+ }
+ Remove-Item -LiteralPath $dir -Recurse -Force
+}

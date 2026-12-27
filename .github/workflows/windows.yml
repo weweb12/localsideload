@@ -9,28 +9,28 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-        id: checkout
-      - uses: dlang-community/setup-dlang@v1
-        id: toolchain
-        with:
-          compiler: ldc-1.34.0
-      - uses: ilammy/msvc-dev-cmd@v1
-        id: msvc
-        with:
-          arch: x64
+      # Fail fast on inexpensive local fixtures before acquiring the
+      # compiler or rebuilding the native engine.
       - name: Offline frontend checks
         shell: powershell
         run: .\tests\Test-Frontend.ps1
       - name: Offline diagnostic checks
-        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' && steps.checkout.outcome == 'success' && steps.msvc.outcome == 'success' }}
         shell: powershell
         run: |
           .\app\Diagnose-Provisioning.ps1 -SelfTest
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: dlang-community/setup-dlang@v1
+        with:
+          compiler: ldc-1.34.0
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
       - name: Rebuild native engine and run synthetic provisioning tests
-        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' && steps.checkout.outcome == 'success' && steps.msvc.outcome == 'success' }}
         shell: powershell
         run: .\build\Build-ProvisioningRevision.ps1
+      - name: Test the actual native credential-input protocol
+        shell: powershell
+        run: .\tests\Test-Frontend.ps1 -NativeEngine (Join-Path $PWD 'runtime\sideloader.exe')
       - uses: actions/upload-artifact@v4
         with:
           name: LocalSideload-native-provisioning-revision
