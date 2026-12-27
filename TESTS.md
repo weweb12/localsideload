@@ -24,3 +24,6 @@ Native runtime files and manifest compared byte-for-byte to 0.2.1. ZIP integrity
 
 ## 0.2.3 Git-managed pilot
 The bundled Apple root DER fingerprint matches Apple official documentation; verified using SHA256 and OpenSSL certificate inspection. Changed launcher to use this root rather than the temp file. Added git checkout byte preservation and update script. Windows execution of revised launcher still pending; native engine unchanged.
+
+## Provisioning lookup diagnostic
+Added Diagnose.cmd and app/Diagnose-Provisioning.ps1 to isolate pre-login URL bag errors. The original pinned Provision dependency consumes plist fields without checking response status or field presence. The diagnostic does not modify the native signing engine or Apple provisioning identity. It checks the SHA-256-pinned root, uses Windows curl with certificate validation and the same URL-bag request headers, prints only status/field-presence booleans, and removes any temporary response. Run the offline XML fixtures with `powershell -NoProfile -ExecutionPolicy Bypass -File app\Diagnose-Provisioning.ps1 -SelfTest`. Windows PowerShell execution and live Apple endpoint results are pending.

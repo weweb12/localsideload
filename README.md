@@ -52,3 +52,6 @@ cd localsideload
 ```
 Close the application, then double-click Update.cmd or run git pull --ff-only to update the same folder. Open Launch.cmd again after updating. Your signing configuration and install history stay under %LOCALAPPDATA%\LocalSideload and are not committed. Do not put IPA files, credentials, signing certificates/private keys, provisioning data, or device pairing records into this repository.
 0.2.3 includes the official Apple root DER already in the original source, validated against its published SHA-256. No manual certificate download or Windows trust-store change is necessary. The engine remains 0.2.0-hardened. Actual signing and in-place refresh are not yet validated on the iPhone.
+
+## Machine-provisioning diagnostic (27 December 2026)
+If installation fails with `plist.InvalidIndexException` before Apple account prompts, close the GUI and run `Diagnose.cmd`. It performs one secure, credential-free lookup with the existing local provisioning identity, reporting HTTP status and whether expected URL-bag fields are present. It does not install anything, post to provisioning endpoints, print identifiers, or change local provisioning files. Share only its displayed diagnostic summary. This diagnostic is not a signing-engine fix.
