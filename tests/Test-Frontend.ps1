@@ -5,7 +5,7 @@ foreach($file in Get-ChildItem $root -Filter *.ps1 -Recurse){
  if($e.Count){throw ($e|Out-String)}
  Write-Host "PASS parser: $($file.Name)"
 }
-Add-Type -AssemblyName System.IO.Compression.FileSystem
+Add-Type -AssemblyName System.IO.Compression,System.IO.Compression.FileSystem
 $source=[IO.File]::ReadAllText((Join-Path $root 'app/LocalSideload.ps1'))
 $ast=[System.Management.Automation.Language.Parser]::ParseInput($source,[ref]$null,[ref]$null)
 $str=$ast.Find({param($node) $node -is [System.Management.Automation.Language.StringConstantExpressionAst] -and $node.Value.Contains('public class LocalRunner')},$true)
@@ -43,7 +43,7 @@ Write-Output 'LOCAL_RESULT|TESTTEAM|org.test.app.TESTTEAM|testdevice'
 exit 0
 '@ | Set-Content $fixture
  $session=New-Object LocalRunner
- $session.Start($shell,('-NoProfile -File "'+$fixture+'"'),$dir,'fixture-ca',$dir,'TESTTEAM','org.test.app.TESTTEAM')
+ $session.Start($shell,('-NoProfile -ExecutionPolicy Bypass -File "'+$fixture+'"'),$dir,'fixture-ca',$dir,'TESTTEAM','org.test.app.TESTTEAM')
  $deadline=[DateTime]::UtcNow.AddSeconds(10);$line='';$prompt=$false;$result=$false
  while([DateTime]::UtcNow -lt $deadline){
   while($session.Lines.TryDequeue([ref]$line)){

@@ -1,6 +1,6 @@
 ﻿# LocalSideload - GPL-3.0. No telemetry or service other than engine's Apple endpoints.
 $ErrorActionPreference='Stop'
-Add-Type -AssemblyName System.Windows.Forms,System.Drawing,System.IO.Compression.FileSystem
+Add-Type -AssemblyName System.Windows.Forms,System.Drawing,System.IO.Compression,System.IO.Compression.FileSystem
 Add-Type -TypeDefinition @'
 using System;
 using System.Diagnostics;
