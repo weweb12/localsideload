@@ -1,7 +1,7 @@
-# LocalSideload 0.2.3 — Git-managed Windows pilot
+# LocalSideload 0.2.4 — Git-managed Windows pilot
 Independent Windows GUI for regular Apple personal-team IPA deployment. Based on Dadoum/Sideloader (GPL-3.0), pinned to commit 631abccace368ececbbd4ed82c35a245834e3af0. No account or subscription with a sideloading provider is required.
 
-**STATUS: cross-compiled Windows x64 pilot, not a hardware-verified release. A newly built hardened engine and runtime DLLs are included; no original Sideloader binary is used. Start with the credential-free checks in START-HERE.md and do not use your primary Apple Account or important app data.**
+**STATUS: Windows x64 pilot built and tested offline on GitHub Actions, not a hardware-verified release. A newly built hardened engine and runtime DLLs are included; no original Sideloader binary is used. Start with the credential-free checks in START-HERE.md and do not use your primary Apple Account or important app data.**
 
 ## Requirements
 - Windows 10/11 x64, built-in Windows PowerShell 5.1 and .NET Framework GUI support.
@@ -56,5 +56,5 @@ Close the application, then double-click Update.cmd or run git pull --ff-only to
 ## Machine-provisioning diagnostic (27 December 2026)
 If installation fails with `plist.InvalidIndexException` before Apple account prompts, close the GUI and run `Diagnose.cmd`. It performs a secure, credential-free lookup with the existing local provisioning identity, reporting HTTP status and whether expected URL-bag fields are present. After a successful lookup, you may explicitly approve one start-provisioning POST to the validated Apple endpoint. This may create a temporary server session but does not complete provisioning, install anything, print identifiers/challenges, or change local provisioning files. Share only its displayed diagnostic summary. This diagnostic is not a signing-engine fix.
 
-## Native provisioning revision 0.2.4 (build branch)
-**Candidate source only until the Windows Actions build succeeds and the new executable and manifest are published together. Do not launch this branch with the old runtime.** The native flow now validates Apple HTTP status, plist types, required fields, explicit error codes, and completion of the ADI handshake, emitting fixed stage labels for failure. Unused routing metadata is no longer mandatory. The original Apple TLS and host restrictions remain in force. No alternate signing provider or relay has been introduced. The main branch remains on the last verified runtime until the build passes.
+## Native provisioning revision 0.2.4
+Windows workflow [#7](https://github.com/weweb12/localsideload/actions/runs/52120077040) passed. Pull main with LocalSideload closed, then reopen Launch.cmd. The engine checks provisioning responses and reports the failed stage. The launcher verifies its input pipe before prompting for credentials. Live Apple login, installation and data-preserving refresh still require physical testing.
