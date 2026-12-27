@@ -27,3 +27,6 @@ The bundled Apple root DER fingerprint matches Apple official documentation; ver
 
 ## Provisioning lookup diagnostic
 Added Diagnose.cmd and app/Diagnose-Provisioning.ps1 to isolate pre-login URL bag errors. The original pinned Provision dependency consumes plist fields without checking response status or field presence. The diagnostic does not modify the native signing engine or Apple provisioning identity. It checks the SHA-256-pinned root, uses Windows curl with certificate validation and the same URL-bag request headers, prints only status/field-presence booleans, and removes any temporary response. Run the offline XML fixtures with `powershell -NoProfile -ExecutionPolicy Bypass -File app\Diagnose-Provisioning.ps1 -SelfTest`. Windows PowerShell execution and live Apple endpoint results are pending.
+
+### Diagnostic revision
+First Windows run stopped before network lookup. The script had assumed a 16-character local UUID, while the pinned engine reinterprets a uint array as bytes, potentially producing 64 hexadecimal characters. Both lengths are now accepted and checked by offline fixtures; safe step labels and field-format booleans are printed. The Apple signing engine is unchanged. Windows execution remains pending.
