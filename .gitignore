@@ -13,3 +13,7 @@ device.json
 policy-test.exe
 *.obj
 *.pdb
+
+*.pfx
+*.pem
+**/obj/

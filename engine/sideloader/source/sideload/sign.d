@@ -18,10 +18,6 @@ import botan.libstate.lookup;
 
 import plist;
 
-import cms.cms_dec;
-
-import server.developersession;
-
 import sideload.bundle;
 import sideload.certificateidentity;
 import sideload.macho;
@@ -44,7 +40,7 @@ Tuple!(PlistDict, PlistDict) sign(
     enum fairPlayDir = "SC_Info";
     auto fairPlayFolder = bundleFolder.buildPath(fairPlayDir);
     if (file.exists(fairPlayFolder)) {
-        file.rmdirRecurse(fairPlayFolder);
+        throw new Exception("Protected IPA unsupported.");
     }
 
     auto bundleId =  bundle.bundleIdentifier();
@@ -76,7 +72,7 @@ Tuple!(PlistDict, PlistDict) sign(
     if (profile) {
         profileData = profile.encodedProfile;
         file.write(bundleFolder.buildPath("embedded.mobileprovision"), profileData);
-        profilePlist = Plist.fromMemory(dataFromCMS(profileData));
+        profilePlist = Plist.fromMemory(profile.content);
         teamId = profilePlist["TeamIdentifier"].array[0].str().native();
     }
 
@@ -153,6 +149,9 @@ Tuple!(PlistDict, PlistDict) sign(
     if (isMultithreaded) {
         subBundlesTask = task(&signSubBundles);
         subBundlesTask.executeInNewThread();
+    } else {
+        // Frameworks and extensions must be signed in single-thread mode too.
+        signSubBundles();
     }
 
     log.debugF!"Signing bundle %s..."(baseName(bundleFolder));

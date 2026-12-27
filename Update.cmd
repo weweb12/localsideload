@@ -12,5 +12,5 @@ if errorlevel 1 (
   pause
   exit /b 1
 )
-echo LocalSideload updated. Open Launch.cmd to start the current version.
+echo Source updated. Use Import-Build.cmd for a new manual build. Existing local builds are unchanged.
 pause

@@ -1,40 +1,51 @@
-name: Build patched LocalSideload for Windows
+name: LocalSideload 0.3.1 for Windows
 on:
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: windows-local-031
+  cancel-in-progress: false
 jobs:
   build:
     runs-on: windows-latest
     timeout-minutes: 20
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      DOTNET_NOLOGO: '1'
     steps:
       - uses: actions/checkout@v4
-      # Fail fast on inexpensive local fixtures before acquiring the
-      # compiler or rebuilding the native engine.
-      - name: Offline frontend checks
-        shell: powershell
-        run: .\tests\Test-Frontend.ps1
-      - name: Offline diagnostic checks
-        shell: powershell
-        run: |
-          .\app\Diagnose-Provisioning.ps1 -SelfTest
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        with:
+          persist-credentials: false
+      - name: Verify source and runtime inputs
+        run: python tests/check.py
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Compile Windows UI and offline profile checks
+        shell: pwsh
+        run: dotnet publish app/LocalSideload.csproj -c Release -o .build-cache/ui
       - uses: dlang-community/setup-dlang@v1
         with:
           compiler: ldc-1.34.0
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
-      - name: Rebuild native engine and run synthetic provisioning tests
+      - name: Build USB engine and test signing without Apple or a device
         shell: powershell
-        run: .\build\Build-ProvisioningRevision.ps1
-      - name: Test the actual native credential-input protocol
-        shell: powershell
-        run: .\tests\Test-Frontend.ps1 -NativeEngine (Join-Path $PWD 'runtime\sideloader.exe')
-      - uses: actions/upload-artifact@v4
+        run: .\build\Build-Windows.ps1 -UiPublished
+      - name: Upload tested portable folder
+        id: package
+        uses: actions/upload-artifact@v4
         with:
-          name: LocalSideload-native-provisioning-revision
-          path: .build-cache/provisioning-revision/
-          include-hidden-files: true
+          name: LocalSideload-0.3.1-win-x64
+          path: .build-cache/portable/
           if-no-files-found: error
           retention-days: 2
+      - name: Print import checksum
+        shell: pwsh
+        env:
+          DIGEST: ${{ steps.package.outputs.artifact-digest }}
+        run: |
+          "LocalSideload 0.3.1 for commit $env:GITHUB_SHA" >> $env:GITHUB_STEP_SUMMARY
+          "Archive SHA-256 = $env:DIGEST" >> $env:GITHUB_STEP_SUMMARY

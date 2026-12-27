@@ -8,6 +8,7 @@ import core.stdc.config;
 import core.stdc.stdint;
 
 import std.algorithm;
+import std.array : array;
 import std.algorithm.iteration;
 import std.bitmanip; alias readBE = std.bitmanip.bigEndianToNative;
 import std.datetime;
@@ -76,7 +77,7 @@ class MachO {
 
         enforce(headersize <= data.length && sizeofcmds <= data.length - headersize, "Invalid Mach-O command table.");
         size_t loc = headersize;
-        linkedit_data_command* codeSigCmd;
+        bool hasSignature = false;
         for (int i = 0; i < ncmds; i++) {
             enforce(loc <= headersize + sizeofcmds && load_command.sizeof <= headersize + sizeofcmds - loc, "Truncated Mach-O load command.");
             auto command = cast(load_command*) data[loc..$].ptr;
@@ -84,6 +85,13 @@ class MachO {
             if (command.cmd == LC_ENCRYPTION_INFO || command.cmd == LC_ENCRYPTION_INFO_64) {
                 enforce(command.cmdsize >= encryption_info_command.sizeof, "Truncated encryption command.");
                 enforce((cast(encryption_info_command*) command).cryptid == 0, "Encrypted App Store executables are unsupported.");
+            }
+            if (command.cmd == LC_CODE_SIGNATURE) {
+                enforce(!hasSignature && command.cmdsize >= linkedit_data_command.sizeof, "Invalid signature command.");
+                hasSignature = true;
+                auto entry = cast(linkedit_data_command*)command;
+                enforce(entry.dataoff >= headersize + sizeofcmds && entry.dataoff <= data.length &&
+                    entry.datasize == data.length - entry.dataoff, "Invalid signature range.");
             }
             loc += command.cmdsize;
 
@@ -114,15 +122,23 @@ class MachO {
     }
 
     static MachO[] parse(ubyte[] data, Architecture arch = Architecture.all) {
+        enforce(data.length >= fat_header.sizeof, "Truncated executable.");
         uint magic = *cast(uint*) data[0..4].ptr;
         if (magic == FAT_CIGAM) {
             auto fatFileHeader = cast(fat_header*) data[0..fat_header.sizeof].ptr;
+            auto count = fatFileHeader.nfat_arch.bigEndianToNative();
+            enforce(count == 1 && data.length >= fat_header.sizeof + fat_arch.sizeof, "Only single-slice arm64 is supported.");
             auto fatArchs = data[fat_header.sizeof..fat_header.sizeof + fatFileHeader.nfat_arch.bigEndianToNative() * fat_arch.sizeof]
                 .chunks(fat_arch.sizeof)
                 .map!((fatArch) => cast(fat_arch*) fatArch.ptr);
             MachO[] machOs = [];
             foreach (fatArch; fatArchs) {
-                MachO[] machO = parse(data[fatArch.offset.bigEndianToNative()..fatArch.offset.bigEndianToNative() + fatArch.size.bigEndianToNative()]);
+                size_t start = fatArch.offset.bigEndianToNative();
+                size_t length = fatArch.size.bigEndianToNative();
+                enforce(start >= fat_header.sizeof + fat_arch.sizeof && start <= data.length &&
+                    length >= mach_header_64.sizeof && length <= data.length - start &&
+                    *cast(uint*)data[start..$].ptr == MH_MAGIC_64, "Invalid slice.");
+                MachO[] machO = parse(data[start..start + length]);
                 if (arch == machO[0].cputype) {
                     return machO;
                 } else if (arch == Architecture.all) {
@@ -138,19 +154,12 @@ class MachO {
         } else if (magic == MH_MAGIC_64) {
             enforce(data.length >= mach_header_64.sizeof, "Truncated Mach-O header.");
             auto header = *cast(mach_header_64*) data.ptr;
+            enforce(header.cputype == 0x0100000c, "Expected arm64 device executable.");
             if (arch != Architecture.all && header.cputype != arch) {
                 throw new InvalidMachOException(format!"The executable is not in the right architecture (%s wanted, but got %s)"(arch, cast(Architecture) header.cputype));
             }
 
             return [new MachO(data, mach_header_64.sizeof, header.cputype, header.cpusubtype, header.ncmds, header.sizeofcmds, header.filetype)];
-        } else if (magic == MH_MAGIC) {
-            enforce(data.length >= mach_header.sizeof, "Truncated Mach-O header.");
-            auto header = *cast(mach_header*) data.ptr;
-            if (arch != Architecture.all && header.cputype != arch) {
-                throw new InvalidMachOException(format!"The executable is not in the right architecture (%s wanted, but got %s)"(arch, cast(Architecture) header.cputype));
-            }
-
-            return [new MachO(data, mach_header.sizeof, header.cputype, header.cpusubtype, header.ncmds, header.sizeofcmds, header.filetype)];
         }
         throw new InvalidMachOException(format!"magic: %x"(magic));
     }
@@ -180,6 +189,7 @@ class MachO {
 
     /// ditto
     bool replaceCodeSignature(ubyte[] sig) {
+        enforce(linkeditCommand !is null, "Missing linkedit segment.");
         size_t sectionSize = pageCeil(sig.length);
 
         linkedit_data_command* codeSigCmd;
@@ -193,6 +203,9 @@ class MachO {
         if (!codeSigCmd) {
             auto endCommandsLocation = headersize + sizeofcmds;
 
+            enforce(data.length - endCommandsLocation >= linkedit_data_command.sizeof &&
+                data[endCommandsLocation .. endCommandsLocation + linkedit_data_command.sizeof].all!(b => b == 0),
+                "No unused space for signature load command.");
             // If adding a linkedit_data_command doesn't cross the page boundary.
             if ((pageFloor(endCommandsLocation + linkedit_data_command.sizeof)) > endCommandsLocation) {
                 throw new SegmentAllocationFailedException();
@@ -238,7 +251,13 @@ class MachO {
         codeSigCmd.dataoff = cast(uint) data.length;
         codeSigCmd.datasize = cast(uint) sig.length;
 
+        // Slice growth may relocate the allocation. Rebind all command pointers.
+        auto before = data.ptr;
+        auto positions = commands.map!(cmd => cast(ubyte*)cmd - before).array;
+        auto linkPosition = cast(ubyte*)linkeditCommand - before;
         data ~= sig;
+        foreach (i, pos; positions) commands[i] = cast(load_command*)(data.ptr + pos);
+        linkeditCommand = cast(load_command*)(data.ptr + linkPosition);
         updateHeader();
 
         return true;
@@ -738,45 +757,49 @@ class DerEntitlementsBlob: Blob {
     ubyte[] entitlementsDer;
 
     this(PlistDict entitlements) {
-        auto encoder = DEREncoder();
-        entitlementsDer = encodeEntitlements(entitlements, encoder).getContents()[].dup;
+        // Apple's current layout: [APPLICATION 16] { version 1, [16] { entries } }.
+        entitlementsDer = tlv(0x70, cast(ubyte[]) [0x02, 0x01, 0x01] ~ encodeValue(entitlements));
     }
 
-    ref DEREncoder encodeEntitlements(Plist elem, return ref DEREncoder encoder) {
-        if (PlistBoolean val = cast(PlistBoolean) elem) {
-            encoder.encode(val.native());
-        } else if (PlistUint val = cast(PlistUint) elem) {
-            encoder.encode(cast(size_t) val);
-        } else if (PlistString val = cast(PlistString) elem) {
-            encoder.encode(ASN1String(val.native(), ASN1Tag.UTF8_STRING));
-        } else if (PlistArray val = cast(PlistArray) elem) {
-            encoder.startCons(ASN1Tag.SEQUENCE, ASN1Tag.CONSTRUCTED);
+    private static ubyte[] tlv(ubyte tag, const(ubyte)[] content) {
+        ubyte[] size;
+        if (content.length < 0x80) size = [cast(ubyte) content.length];
+        else {
+            for (size_t n = content.length; n; n >>= 8) size = cast(ubyte) (n & 0xff) ~ size;
+            size = cast(ubyte) (0x80 | size.length) ~ size;
+        }
+        return tag ~ size ~ content;
+    }
+
+    private static ubyte[] encodeValue(Plist elem) {
+        import std.algorithm.sorting : sort;
+        if (auto val = cast(PlistBoolean) elem) return tlv(0x01, [val.native() ? 0xff : 0x00]);
+        if (auto val = cast(PlistString) elem) return tlv(0x0c, cast(const(ubyte)[]) val.native());
+        if (auto val = cast(PlistUint) elem) {
+            ubyte[] number;
+            for (ulong n = val.native(); n; n >>= 8) number = cast(ubyte) (n & 0xff) ~ number;
+            if (!number.length || number[0] & 0x80) number = cast(ubyte) 0 ~ number;
+            return tlv(0x02, number);
+        }
+        if (auto val = cast(PlistArray) elem) {
+            ubyte[] content;
             auto iterator = val.iter();
             Plist child;
-            while (iterator.next(child)) {
-                encodeEntitlements(child, encoder);
-            }
-
-            encoder.endCons();
-        } else if (PlistDict val = cast(PlistDict) elem) {
-            encoder.startCons(ASN1Tag.SET, ASN1Tag.CONSTRUCTED);
+            while (iterator.next(child)) content ~= encodeValue(child);
+            return tlv(0x30, content);
+        }
+        if (auto val = cast(PlistDict) elem) {
+            ubyte[][string] entries;
             auto iterator = val.iter();
-
             Plist child;
             string key;
-            while (iterator.next(child, key)) {
-                encoder.startCons(ASN1Tag.SEQUENCE, ASN1Tag.CONSTRUCTED);
-                encoder.encode(ASN1String(key, ASN1Tag.UTF8_STRING));
-                encodeEntitlements(child, encoder);
-                encoder.endCons();
-            }
-
-            encoder.endCons();
-        } else {
-            throw new UnsupportedEntitlementsException();
+            while (iterator.next(child, key))
+                entries[key.idup] = tlv(0x30, tlv(0x0c, cast(const(ubyte)[]) key) ~ encodeValue(child));
+            ubyte[] content;
+            foreach (name; entries.keys.sort()) content ~= entries[name];
+            return tlv(0xb0, content);
         }
-
-        return encoder;
+        throw new UnsupportedEntitlementsException();
     }
 
     uint type() => CSSLOT_DER_ENTITLEMENTS;
@@ -824,8 +847,6 @@ class SignatureBlob: Blob {
         // made to match as closely as possible zsign
         OIDS.setDefaults();
 
-        auto rng = identity.rng;
-        PKSigner signer = PKSigner(identity.privateKey, "EMSA3(SHA-256)");
 
         X509Certificate appleWWDRCert = X509Certificate(Vector!ubyte(appleWWDRG3));
         X509Certificate appleRootCA = X509Certificate(Vector!ubyte(appleRoot));
@@ -940,7 +961,7 @@ class SignatureBlob: Blob {
                                 // SignatureAlgorithmIdentifier
                                 .encode(AlgorithmIdentifier("RSA", false))
                                 // SignatureValue
-                                .encode(signer.signMessage(attrToSign, rng), ASN1Tag.OCTET_STRING)
+                                .encode(identity.signAttributes(attrToSign[].dup), ASN1Tag.OCTET_STRING)
                             .endCons()
                         .endCons()
                     .endCons()
@@ -949,7 +970,7 @@ class SignatureBlob: Blob {
         return der;
     }
 
-    uint length() => 5000;
+    uint length() => 8192;
 
     ubyte[] encode(ubyte[][] previousEncodedBlobs) {
         auto codeDirectories = previousEncodedBlobs

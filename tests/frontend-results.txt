@@ -1,9 +1,0 @@
-PASS parser: Build-Windows.ps1
-PASS parser: Test-Frontend.ps1
-PASS parser: LocalSideload.ps1
-PASS C# process bridge compilation
-PASS valid IPA structure and SHA256
-PASS invalid IPA rejected: noapp
-PASS invalid IPA rejected: traversal
-PASS invalid IPA rejected: multiapp
-PASS interactive prompt, output filtering, success marker and exit code

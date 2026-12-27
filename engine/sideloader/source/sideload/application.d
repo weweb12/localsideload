@@ -15,7 +15,7 @@ import slf4d;
 
 import plist;
 
-import server.developersession;
+
 import sideload.bundle;
 import sideload.plugin;
 
@@ -79,11 +79,5 @@ class Application: Bundle {
 
     void cleanup() {
         if (tempPath.length && file.exists(tempPath)) file.rmdirRecurse(tempPath);
-    }
-
-    /// Fetches a mobileprovision file for the app
-    void provisionApplication(DeveloperSession account, DeveloperTeam team) {
-        auto appBundleIdentifier = appInfo["CFBundleIdentifier"].str().native();
-        getLogger().infoF!"AppID: %s.%s"(appBundleIdentifier, team.teamId);
     }
 }

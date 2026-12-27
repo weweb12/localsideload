@@ -1,60 +1,21 @@
-# LocalSideload 0.2.4 — Git-managed Windows pilot
-Independent Windows GUI for regular Apple personal-team IPA deployment. Based on Dadoum/Sideloader (GPL-3.0), pinned to commit 631abccace368ececbbd4ed82c35a245834e3af0. No account or subscription with a sideloading provider is required.
+# LocalSideload 0.3.1 for Windows x64
 
-**STATUS: Windows x64 pilot built and tested offline on GitHub Actions, not a hardware-verified release. A newly built hardened engine and runtime DLLs are included; no original Sideloader binary is used. Start with the credential-free checks in START-HERE.md and do not use your primary Apple Account or important app data.**
+Experimental offline USB installer and local development signer. This is a source branch for manual validation. See [Start here](START-HERE.md), [Build](BUILD.md), [Tests](TESTS.md) and [Security](SECURITY.md).
 
-## Requirements
-- Windows 10/11 x64, built-in Windows PowerShell 5.1 and .NET Framework GUI support.
-- iPhone connected using a data-capable USB cable; unlocked, Trust This Computer accepted.
-- Apple Mobile Device USB transport/service if not already installed. Obtain Apple drivers from Apple/Apple Devices, not random driver downloads. This is an Apple OS/device component, not a third-party sideloading service.
-- An Apple account registered for free developer personal-team provisioning, including 2FA. A separate account used just for deployment is preferable.
-- An authorized, compatible, unencrypted IPA (apps containing encrypted App Store binaries or special entitlements may not work).
-- Apple authentication, developer provisioning and certificate servers reachable; no external anisette relay is necessary in the reviewed source.
-- Developer Mode may need enabling on the phone. iPhone 14 Pro Max itself is not a compatibility guarantee: installed iOS version and IPA requirements matter.
+Keep the Apple Devices app installed. It supplies Windows device connectivity. LocalSideload detects the package version and uses the USB connection through libimobiledevice. It does not load private Apple Devices DLLs or require iCloud, iTunes, an Android runtime, a sideloading service, or an Apple password.
 
-## Start the packaged app
-1. Extract the whole Windows package to a normal user-owned folder.
-2. Double-click Launch.cmd. The GUI verifies the runtime hash manifest, then checks the patched engine version. No administrator privileges are requested by the GUI.
-3. Click Check Apple connection before sign-in; this verifies the local plist round-trip and Apple HTTPS endpoint without credentials. Then connect the iPhone, unlock it, accept Trust and click Detect iPhone.
-4. Select the original IPA. File checks reject obvious invalid or path-traversal archives.
-5. Click Install IPA. Sign in locally when prompted; first run may download Apple authentication libraries directly from Apple (consent required). No password or verification code is saved by the graphical wrapper.
-6. Confirm the app opens on the iPhone.
-7. Keep the original IPA and the app's local configuration directory. Refresh from the history list with the same device and signing team before its provisioning expires. Refresh by day six is a conservative reminder, not a measured profile expiration.
+**Important limitation** — The previous Apple machine registration request failed with -29003. This branch removes that request. It cannot register an Apple account, create signing materials or renew a free profile. An unsigned app still needs a current matching Apple profile plus a signing identity with its private key. Windows device pairing does not supply them. Apple's documented Personal Team path uses [Xcode](https://developer.apple.com/support/compare-memberships/).
 
-## Refresh and data
-Refreshing normally replaces the installed app in place and preserves its sandbox, provided the bundle identifier and Apple team match and iOS accepts the update. A fresh seven-day personal-team profile is issued subject to Apple's limits. No intentional uninstall or revocation is included in the GUI. The engine derives an identifier by appending the team ID. The app checks device, original IPA SHA256, expected team and expected bundle identifier on refresh. Never delete the installed app to fix an expired profile unless data has been backed up and you accept the loss. Verify preservation with a non-sensitive test app first.
+## What's included
 
-## Local files
-%LOCALAPPDATA%\LocalSideload holds the install-history JSON, machine provisioning identity and signing keys used by the engine, first-run Apple libraries. The runtime includes an explicit public CA bundle. Keep the configuration private. Password and 2FA values are sent through local stdin, are not command-line parameters, and are not stored by the wrapper. They still exist transiently in memory. Keys are stored by the upstream certificate manager as PEM files in the user-owned directory, not an encrypted vault.
+- Install an already development-signed IPA with an embedded profile, or re-sign a temporary copy with your existing local credentials.
+- Verify the profile CMS signature and pinned chain, current expiry, exact team and bundle ID, device membership, and local identity for signing. Read from Windows Personal or use an ephemeral PFX import.
+- Apply the 0.3.0 single-thread framework signing fix and Mach-O changes to the D engine. Handle a single arm64 slice. No classic iCloud helper or prebuilt application executables from the 0.3.0 archive.
+- Use a separate update operation with a local receipt. No deliberate uninstall function or automatic certificate revocation.
+- Build both executables and test with simulated app structures using a manual GitHub Actions workflow. No automatic build or publishing.
 
-## Limitations
-- Cross-compiled Windows x64 PE executable included. Native Windows execution and iPhone installation are untested. Official Microsoft Visual C++ x64 runtime and Apple USB transport may be needed. See START-HERE.md.
-- No assurance that Apple private endpoints continue working or that an arbitrary IPA can be re-signed; Apple does not guarantee this workflow.
-- Apple limits on free profiles (7 days), app IDs and devices apply. No jailbreak, DRM bypass, certificate-revocation automation or exploit-based signing is exposed.
-- Secure failures are deliberate: no TLS verification bypass, non-Apple destination, proxy or redirect fallback is allowed in the patched HTTP client. Apple endpoint changes can stop installation until re-reviewed.
-- A first-party Apple APK library is proprietary and not part of the open-source audit. The device runtime build recipe references a legacy package for the local USB ABI; security review/modernization remains open. See SECURITY.md.
-- No automatic background refresh or scheduling: manually select Refresh in the app, with Apple login as prompted.
+## Scope
 
-See START-HERE.md for detailed steps, BUILD.md for rebuild, SECURITY.md for review and TESTS.md for validation.
+Test only with trusted, personally built, simple iOS development IPAs. One app, no extensions, no encrypted content, no wildcard app IDs. Local signing targets single-slice arm64, RSA 2048, Apple WWDR G3, and simple entitlements. Apps requiring complex capabilities, extra provisioning profiles or different signing chains may fail. iOS decides whether the app can be installed and launched. The pre-signed path checks the profile and presence of signature resources, without validating every executable signature locally.
 
-## Launcher hotfix 0.2.1
-See HOTFIX-0.2.1.md. Engine version remains 0.2.0-hardened; runtime hashes are identical.
-
-## Apple TLS hotfix 0.2.2
-See APPLE-TRUST.md. The Windows curl preflight checks Apple TLS using the exact official root (HTTP 200/401); the existing original engine uses the newly combined app-local trust bundle and its original mandatory TLS verification.
-
-## Git-managed installation (recommended)
-This private repository includes the original cross-compiled Windows x64 engine, runtime DLLs and hash manifest. Clone once using Git for Windows or GitHub Desktop; no separate archive extraction, compiler or build tool is required to run the pilot.
-```powershell
-git clone https://github.com/weweb12/localsideload.git
-cd localsideload
-.\Launch.cmd
-```
-Close the application, then double-click Update.cmd or run git pull --ff-only to update the same folder. Open Launch.cmd again after updating. Your signing configuration and install history stay under %LOCALAPPDATA%\LocalSideload and are not committed. Do not put IPA files, credentials, signing certificates/private keys, provisioning data, or device pairing records into this repository.
-0.2.3 includes the official Apple root DER already in the original source, validated against its published SHA-256. No manual certificate download or Windows trust-store change is necessary. The engine remains 0.2.0-hardened. Actual signing and in-place refresh are not yet validated on the iPhone.
-
-## Machine-provisioning diagnostic (27 December 2026)
-If installation fails with `plist.InvalidIndexException` before Apple account prompts, close the GUI and run `Diagnose.cmd`. It performs a secure, credential-free lookup with the existing local provisioning identity, reporting HTTP status and whether expected URL-bag fields are present. After a successful lookup, you may explicitly approve one start-provisioning POST to the validated Apple endpoint. This may create a temporary server session but does not complete provisioning, install anything, print identifiers/challenges, or change local provisioning files. Share only its displayed diagnostic summary. This diagnostic is not a signing-engine fix.
-
-## Native provisioning revision 0.2.4
-Windows workflow [#7](https://github.com/weweb12/localsideload/actions/runs/52120077040) passed. Pull main with LocalSideload closed, then reopen Launch.cmd. The engine checks provisioning responses and reports the failed stage. The launcher verifies its input pipe before prompting for credentials. Live Apple login, installation and data-preserving refresh still require physical testing.
+The active build is defined by engine/sideloader/dub.json and app/LocalSideload.csproj. Unused upstream UI and HTTP library sources are historical references only. Their instructions are not applicable to this build. See [notices](licenses/NOTICE.md).
