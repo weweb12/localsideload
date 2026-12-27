@@ -94,7 +94,24 @@ public static class MockEngine {
  if($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $fixture -PathType Leaf)){throw 'Mock console executable compilation failed.'}
  }
  $session=New-Object LocalRunner
- $session.Start($fixture,$arguments,$working,'fixture-ca',$dir,'TESTTEAM','org.test.app.TESTTEAM')
+ # Force the relevant Framework configuration on CI. Restore it even on failure.
+ $savedEncoding=[Console]::InputEncoding
+ $changedEncoding=$false
+ try {
+  if($env:GITHUB_ACTIONS -eq 'true' -and $savedEncoding.CodePage -ne 65001){
+   try{[Console]::InputEncoding=[Text.UTF8Encoding]::new($true);$changedEncoding=$true}
+   catch [System.IO.IOException]{Write-Host 'Detached console, testing inherited encoding.'}
+  }
+  $before=[Console]::InputEncoding
+  $session.Start($fixture,$arguments,$working,'fixture-ca',$dir,'TESTTEAM','org.test.app.TESTTEAM')
+  $after=[Console]::InputEncoding
+  if($before.CodePage -ne $after.CodePage -or $before.GetPreamble().Length -ne $after.GetPreamble().Length){throw 'Console encoding not restored'}
+  $prefix=$session.Process.StandardInput.Encoding.GetPreamble().Length
+  Write-Host "Input code page $($before.CodePage), parent prefix bytes $($before.GetPreamble().Length), pipe prefix bytes $prefix"
+  if($before.CodePage -eq 65001 -and $prefix -ne 0){throw 'Unexpected UTF-8 preamble in child writer'}
+ }finally{
+  if($changedEncoding){[Console]::InputEncoding=$savedEncoding}
+ }
  $deadline=[DateTime]::UtcNow.AddSeconds(15);$line='';$prompts=0;$result=$false
  while([DateTime]::UtcNow -lt $deadline){
   while($session.Lines.TryDequeue([ref]$line)){

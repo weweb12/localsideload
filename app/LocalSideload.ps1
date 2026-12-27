@@ -8,6 +8,7 @@ using System.Collections.Concurrent;
 using System.Threading;
 using System.Text;
 public class LocalRunner {
+ private static readonly object StartLock = new object();
  public Process Process;
  public readonly ConcurrentQueue<string> Lines = new ConcurrentQueue<string>();
  public volatile bool Done;
@@ -30,7 +31,20 @@ public class LocalRunner {
   Process = new Process(); Process.StartInfo=info;
   Process.OutputDataReceived += (s,e)=>{if(e.Data!=null && (e.Data.StartsWith("LOCAL_USB|") || e.Data.StartsWith("LOCAL_INPUT|") || e.Data.StartsWith("LOCAL_PROGRESS|") || e.Data.StartsWith("LOCAL_RESULT|") || e.Data.StartsWith("LOCAL_ERROR|") || e.Data.StartsWith("LOCAL_TLS|") || e.Data=="LocalSideload-0.2.4-hardened")) Lines.Enqueue(e.Data);};
   Process.ErrorDataReceived += (s,e)=>{}; // never persist sensitive upstream output
-  Process.Start(); Process.BeginOutputReadLine(); Process.BeginErrorReadLine();
+  // Framework constructs and auto-flushes StandardInput inside Start().
+  // Keep the console code page unchanged. Only replace the UTF-8 encoding
+  // object when it would emit a preamble. Restore it before returning.
+  lock(StartLock) {
+   var previous = Console.InputEncoding;
+   bool change = previous.CodePage == 65001 && previous.GetPreamble().Length != 0;
+   try {
+    if(change) Console.InputEncoding = new UTF8Encoding(false,true);
+    Process.Start();
+   } finally {
+    if(change) Console.InputEncoding = previous;
+   }
+  }
+  Process.BeginOutputReadLine(); Process.BeginErrorReadLine();
   ThreadPool.QueueUserWorkItem(_=>{try{Process.WaitForExit();ExitCode=Process.ExitCode;}finally{Done=true;}});
  }
  // Write the exact UTF-8 bytes expected by D's readln on every Windows
@@ -199,7 +213,7 @@ function Verify-Runtime {
 }
 function Start-JobLocal($mode,$arguments,$team='',$bundle=''){
  if($script:runner -and !$script:runner.Done){return}
- $script:operation=$mode;$script:result=$null;$script:lastError='';$script:runner=New-Object LocalRunner
+ $script:pipeReady=$false;$script:operation=$mode;$script:result=$null;$script:lastError='';$script:runner=New-Object LocalRunner
  Set-Busy $true
  try{Verify-Runtime}catch{$script:verified=$false;$script:networkVerified=$false;$setup.Text='Runtime verification failed.';$status.Text=$_.Exception.Message;$script:runner=$null;Set-Busy $false;return}
  try{
@@ -253,7 +267,8 @@ $timer.Add_Tick({
    $timer.Stop()
    try{
     if($script:operation -ne 'install'){throw 'Unexpected input request.'}
-    if($line -eq 'LOCAL_INPUT|handshake'){$r.SendHandshake()}
+    if($line -ceq 'LOCAL_INPUT|handshake' -and !$script:pipeReady){$r.SendHandshake();$script:pipeReady=$true}
+    elseif(!$script:pipeReady -or $line -cnotmatch '^LOCAL_INPUT\|(account|password|2fa)\z'){throw 'Unexpected authentication prompt.'}
     else{$answer=Ask-Secret $line.Substring(12);if($answer){$r.Send($answer)}else{$r.Cancel()}}
    }
    catch{$r.Cancel();$status.Text='Could not send authentication input. Operation cancelled.'}
