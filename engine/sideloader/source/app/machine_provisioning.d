@@ -161,6 +161,11 @@ void provisionLocalMachine(ADI adi, Device device, ulong dsId) {
 
 // Local, synthetic plist tests. No Apple connection, account or iPhone.
 int testLocalProvisioning() {
+    // Exercise the exact endpoint policy linked into the release engine,
+    // rather than separately invoking the compiler in debug mode.
+    import requests.local_policy : testLocalEndpointPolicy;
+    testLocalEndpointPolicy();
+    writeln("LOCAL_CHECK|endpoint-policy-tests-ok"); stdout.flush();
     auto fixture = dict("urls", dict("midStartProvisioning", "https://gsa.apple.com/start",
         "midFinishProvisioning", "https://gsa.apple.com/finish"));
     auto root = cast(PlistDict) Plist.fromXml(fixture.toXml());

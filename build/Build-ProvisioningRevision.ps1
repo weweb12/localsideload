@@ -40,7 +40,8 @@ try {
     if ($LASTEXITCODE -ne 0 -or ($version -join "`n") -notmatch 'LocalSideload-0.2.4-hardened') { throw 'Engine version test failed.' }
     $test = & .\sideloader.exe test-provisioning
     if ($LASTEXITCODE -ne 0 -or ($test -join "`n") -notmatch 'LOCAL_CHECK\|provisioning-tests-ok') { throw 'Native provisioning parser tests failed.' }
-    Write-Host 'PASS Windows native provisioning parser tests'
+    if (($test -join "`n") -notmatch 'LOCAL_CHECK\|endpoint-policy-tests-ok') { throw 'Native endpoint policy tests failed.' }
+    Write-Host 'PASS Windows native provisioning parser and endpoint policy tests'
 } finally { Pop-Location }
 # Only the newly compiled engine changes. Keep every original DLL/CA hash.
 foreach ($record in $records) {

@@ -11,17 +11,22 @@ bool allowedAppleEndpoint(string scheme, string host, ushort port, string userna
          h == "mzstatic.com" || h.endsWith(".mzstatic.com"));
 }
 
-unittest {
-    assert(allowedAppleEndpoint("https", "gsa.apple.com", 443, "", ""));
-    assert(allowedAppleEndpoint("https", "developerservices2.apple.com", 443, "", ""));
-    assert(allowedAppleEndpoint("https", "apps.mzstatic.com", 443, "", ""));
-    assert(allowedAppleEndpoint("https", "APPLE.COM", 443, "", ""));
-    assert(!allowedAppleEndpoint("http", "gsa.apple.com", 80, "", ""));
-    assert(!allowedAppleEndpoint("https", "apple.com.evil.test", 443, "", ""));
-    assert(!allowedAppleEndpoint("https", "fakeapple.com", 443, "", ""));
-    assert(!allowedAppleEndpoint("https", "relay.example", 443, "", ""));
-    assert(!allowedAppleEndpoint("https", "gsa.apple.com", 444, "", ""));
-    assert(!allowedAppleEndpoint("https", "gsa.apple.com", 443, "fake", ""));
-    assert(!allowedAppleEndpoint("https", "gsa.apple.com", 443, "", "fake"));
-    assert(!allowedAppleEndpoint("https", "127.0.0.1", 443, "", ""));
+// Also invoked by the release executable's credential-free self-test.
+// Unlike assert, enforce retains these checks in release builds.
+void testLocalEndpointPolicy() {
+    import std.exception : enforce;
+    enforce(allowedAppleEndpoint("https", "gsa.apple.com", 443, "", ""));
+    enforce(allowedAppleEndpoint("https", "developerservices2.apple.com", 443, "", ""));
+    enforce(allowedAppleEndpoint("https", "apps.mzstatic.com", 443, "", ""));
+    enforce(allowedAppleEndpoint("https", "APPLE.COM", 443, "", ""));
+    enforce(!allowedAppleEndpoint("http", "gsa.apple.com", 80, "", ""));
+    enforce(!allowedAppleEndpoint("https", "apple.com.evil.test", 443, "", ""));
+    enforce(!allowedAppleEndpoint("https", "fakeapple.com", 443, "", ""));
+    enforce(!allowedAppleEndpoint("https", "relay.example", 443, "", ""));
+    enforce(!allowedAppleEndpoint("https", "gsa.apple.com", 444, "", ""));
+    enforce(!allowedAppleEndpoint("https", "gsa.apple.com", 443, "fake", ""));
+    enforce(!allowedAppleEndpoint("https", "gsa.apple.com", 443, "", "fake"));
+    enforce(!allowedAppleEndpoint("https", "127.0.0.1", 443, "", ""));
 }
+
+unittest { testLocalEndpointPolicy(); }

@@ -21,16 +21,12 @@ jobs:
       - name: Offline frontend checks
         shell: powershell
         run: .\tests\Test-Frontend.ps1
-      - name: Offline diagnostic and endpoint policy checks
+      - name: Offline diagnostic checks
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' && steps.checkout.outcome == 'success' && steps.msvc.outcome == 'success' }}
         shell: powershell
         run: |
           .\app\Diagnose-Provisioning.ps1 -SelfTest
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ldc2 -unittest -main -of=policy-test.exe engine/requests/source/requests/local_policy.d
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          .\policy-test.exe
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Rebuild native engine and run synthetic provisioning tests
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' && steps.checkout.outcome == 'success' && steps.msvc.outcome == 'success' }}
         shell: powershell

@@ -6,6 +6,7 @@ using System;
 using System.Diagnostics;
 using System.Collections.Concurrent;
 using System.Threading;
+using System.Text;
 public class LocalRunner {
  public Process Process;
  public readonly ConcurrentQueue<string> Lines = new ConcurrentQueue<string>();
@@ -31,7 +32,19 @@ public class LocalRunner {
   Process.Start(); Process.BeginOutputReadLine(); Process.BeginErrorReadLine();
   ThreadPool.QueueUserWorkItem(_=>{try{Process.WaitForExit();ExitCode=Process.ExitCode;}finally{Done=true;}});
  }
- public void Send(string value){Process.StandardInput.WriteLine(value); Process.StandardInput.Flush();}
+ // Write the exact UTF-8 bytes expected by D's readln on every Windows
+ // code page. Do not let .NET Framework's console-derived StreamWriter
+ // insert an encoding preamble (BOM) or transform account/password bytes.
+ public void Send(string value) {
+  if(String.IsNullOrEmpty(value) || value.IndexOfAny(new[]{'\r','\n','\0'}) >= 0)
+   throw new ArgumentException("Invalid single-line input.");
+  var bytes = new UTF8Encoding(false,true).GetBytes(value+"\r\n");
+  try {
+   var input = Process.StandardInput.BaseStream;
+   input.Write(bytes,0,bytes.Length);
+   input.Flush();
+  } finally {Array.Clear(bytes,0,bytes.Length);}
+ }
  public void Cancel(){try{if(!Process.HasExited)Process.Kill();}catch{}}
 }
 '@
@@ -235,7 +248,9 @@ $timer.Add_Tick({
   elseif($line.StartsWith('LOCAL_USB|')){[void]$list.Items.Add($line.Substring(10))}
   elseif($line.StartsWith('LOCAL_INPUT|')){
    $timer.Stop()
-   try{$answer=Ask-Secret $line.Substring(12);if($answer){$r.Send($answer);$answer=$null}else{$r.Cancel()}}finally{$timer.Start()}
+   try{$answer=Ask-Secret $line.Substring(12);if($answer){$r.Send($answer)}else{$r.Cancel()}}
+   catch{$r.Cancel();$status.Text='Could not send authentication input. Operation cancelled.'}
+   finally{$answer=$null;$timer.Start()}
   }
   elseif($line.StartsWith('LOCAL_PROGRESS|')){$p=$line.Split('|',3);$progress.Value=[Math]::Max(0,[Math]::Min(100,[int]$p[1]));$status.Text=$p[2]}
   elseif($line.StartsWith('LOCAL_ERROR|')){$script:lastError=($line.Substring(12) -replace '[^A-Za-z0-9_.-]','')}
