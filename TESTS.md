@@ -30,3 +30,6 @@ Added Diagnose.cmd and app/Diagnose-Provisioning.ps1 to isolate pre-login URL ba
 
 ### Diagnostic revision
 First Windows run stopped before network lookup. The script had assumed a 16-character local UUID, while the pinned engine reinterprets a uint array as bytes, potentially producing 64 hexadecimal characters. Both lengths are now accepted and checked by offline fixtures; safe step labels and field-format booleans are printed. The Apple signing engine is unchanged. Windows execution remains pending.
+
+### Start-provisioning probe
+The Windows lookup diagnostic returned HTTP 200 with both expected URL fields present. Added a single optional start-provisioning request, only with explicit user consent, against an HTTPS Apple-domain URL from the validated response. It checks the response dictionary and challenge presence and prints only numeric status codes, not response bodies or identifiers. Does not finish provisioning. Added offline fixtures for URL policy, successful challenge and numeric error responses. Native runtime remains unchanged; live start request and PowerShell fixture execution are pending.
