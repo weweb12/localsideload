@@ -9,22 +9,30 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        id: checkout
       - uses: dlang-community/setup-dlang@v1
+        id: toolchain
         with:
           compiler: ldc-1.34.0
       - uses: ilammy/msvc-dev-cmd@v1
+        id: msvc
         with:
           arch: x64
-      - name: Offline frontend and security checks
+      - name: Offline frontend checks
+        shell: powershell
+        run: .\tests\Test-Frontend.ps1
+      - name: Offline diagnostic and endpoint policy checks
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' && steps.checkout.outcome == 'success' && steps.msvc.outcome == 'success' }}
         shell: powershell
         run: |
-          .\tests\Test-Frontend.ps1
           .\app\Diagnose-Provisioning.ps1 -SelfTest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ldc2 -unittest -main -of=policy-test.exe engine/requests/source/requests/local_policy.d
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           .\policy-test.exe
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Rebuild native engine and run synthetic provisioning tests
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' && steps.checkout.outcome == 'success' && steps.msvc.outcome == 'success' }}
         shell: powershell
         run: .\build\Build-ProvisioningRevision.ps1
       - uses: actions/upload-artifact@v4

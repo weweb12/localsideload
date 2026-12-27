@@ -241,7 +241,8 @@ $timer.Add_Tick({
   elseif($line.StartsWith('LOCAL_ERROR|')){$script:lastError=($line.Substring(12) -replace '[^A-Za-z0-9_.-]','')}
   elseif($line.StartsWith('LOCAL_RESULT|')){$script:result=$line.Split('|')}
  }
- if(!$r.Done){return}
+ # The child may emit its final marker between draining and observing Done.
+ if(!$r.Done -or !$r.Lines.IsEmpty){return}
  $script:runner=$null;Set-Busy $false
  if($script:operation -eq 'verify'){
   $script:verified=$script:verified -and ($r.ExitCode -eq 0);Set-Busy $false

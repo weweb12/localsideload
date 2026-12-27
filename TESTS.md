@@ -39,3 +39,6 @@ The user's Windows curl diagnostic succeeded for both URL lookup and start chall
 
 ### Windows CI first attempt
 Run 52115742372 successfully installed the D compiler and MSVC environment. All seven PowerShell files parsed successfully and the C# process bridge compiled. The test harness stopped on a missing System.IO.Compression assembly when constructing a ZIP fixture; native engine compilation did not run. Explicitly load both compression assemblies and use process-scoped execution policy only for the synthetic child fixture. Re-run the updated branch to verify.
+
+### Windows CI second attempt
+Run 52116159771 passed all PowerShell parser checks, the C# process bridge compile, and real ZIP/IPA validity and malicious-path fixtures. The external PowerShell mock process failed its stdin/stdout test before native compilation. Replace it with a synthetic C# console executable compiled with the installed Windows .NET Framework compiler, retaining the same prompt/response, output-filter and exit assertions and printing safe failure flags. The GUI defers completion when final protocol lines remain queued. Run independent offline policy checks and native compilation even when an earlier frontend test fails, but do not upload a release artifact unless all steps pass. No new native binary yet.
