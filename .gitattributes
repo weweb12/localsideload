@@ -1,0 +1,2 @@
+# Preserve exact Windows runtime bytes, certificates and script BOMs.
+* -text

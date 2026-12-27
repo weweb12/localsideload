@@ -1,0 +1,54 @@
+{
+    "name": "localsideload-engine",
+    "description": "A tool to manage Apple developer certificates for personal devs account, and hence allowing the development of iOS applications on Linux.",
+    "authors": [
+        "Dadoum"
+    ],
+    "targetType": "executable",
+    "stringImportPaths": [
+        "resources/"
+    ],
+    "buildRequirements": [
+        "allowWarnings",
+        "requireBoundsCheck"
+    ],
+    "dependencies": {
+        "botan": "~>1.13",
+        "dynamic-loader": {
+            "repository": "git+https://github.com/Dadoum/dynamicloader.git",
+            "version": "9202b389affa6be0740e7295dea8f0146537a784"
+        },
+        "intel-intrinsics": "~>1.11.15",
+        "plist-d": {
+            "repository": "git+https://github.com/Dadoum/libplist-d.git",
+            "version": "6fdaa60d62bbf7c55044069e8f03cbe74401c444"
+        },
+        "provision": {
+            "repository": "git+https://github.com/Dadoum/Provision.git",
+            "version": "645d56d8e8c86c057893321843db00b21f1aaeb2"
+        },
+        "requests": {
+            "path": "../requests"
+        },
+        "slf4d": "~>2",
+        "argparse": "~>1.3.0",
+        "progress": "~>5.0.2"
+    },
+    "subConfigurations": {
+        "provision": "libplist"
+    },
+    "targetPath": "bin",
+    "targetName": "sideloader",
+    "sourcePaths": [
+        "source/",
+        "frontends/cli/source/"
+    ],
+    "dflags-ldc": [
+        "--link-defaultlib-shared=false"
+    ],
+    "excludedSourceFiles": [
+        "source/sideload/ct_bypass.d",
+        "source/sideload/appstore_code_dir.d",
+        "frontends/cli/source/sign.d"
+    ]
+}

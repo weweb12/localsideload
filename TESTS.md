@@ -1,0 +1,26 @@
+# 0.2.0 verification record (26 December 2026)
+
+## Executed in this workspace
+- Pinned DUB dependency archives acquired and hashed; local patched requests selected.
+- LDC 1.34.0 cross compiler and linker successfully produced a Windows x64 PE console executable from the complete hardened engine, including provisioning, signing, USB and preflight paths.
+- PE/COFF import inspection: KERNEL32, USER32, ADVAPI32, WS2_32, vcruntime140, ucrtbase; runtime DLL imports inspected separately. The required USB wrapper symbols matched the candidate DLL exports. Legacy plist binding uses its existing plist-to-XML/bin free functions, not the newer plist_mem_free export.
+- PowerShell script parser checks; C# process bridge compilation; valid synthetic IPA SHA256; missing app, path traversal and multiple-app rejection; mock prompt/output isolation/result/exit-code protocol. See tests/Test-Frontend.ps1.
+- D allowlist function compiled and unit tested, covering Apple domains, scheme, port, userinfo, suffix attacks and loopback.
+- Runtime manifest generated and verified for every shipped file. ZIP integrity checked after packaging.
+
+## Pending physical acceptance
+- Actual Windows process start and DLL binding, credential-free Apple HTTPS check, USB device enumeration and trusted handshake.
+- Current Apple APK authentication libraries, free-team login, 2FA and personal-team device/certificate/profile APIs.
+- Install and launch on actual iPhone, refresh without data loss, expiration recovery, different device/team/IPA rejection, network and cancellation cases. Use a test account and harmless test IPA.
+- Actual network capture verifying no third-party destinations, comprehensive TLS integration tests, independent code/dependency security review, modern USB DLL replacement, and native Windows reproducibility.
+
+Passing cross-compilation, static review and mock tests are not substitutes for execution on Windows and a physical iPhone. This pilot is not a claim of guaranteed compatibility or perfection.
+
+## 0.2.1 launcher hotfix (27 December 2026)
+Original ZIP recovered and all nine runtime file hashes revalidated. New ZIP checked for corruption and runtime files compared byte-for-byte against original. JSON array normalization, missing/extra/modified/duplicate runtime regression tests included in tests/Test-RuntimeIntegrity.ps1; executing them on Windows PowerShell 5.1 remains pending. No new engine build or physical device test.
+
+## 0.2.2 launcher trust hotfix
+Native runtime files and manifest compared byte-for-byte to 0.2.1. ZIP integrity and SHA-256 verified. Test-AppleTrust.ps1 supplied for actual PowerShell 5.1 execution; not run in this Linux workspace. Actual engine provisioning TLS and sign-in remain pending.
+
+## 0.2.3 Git-managed pilot
+The bundled Apple root DER fingerprint matches Apple official documentation; verified using SHA256 and OpenSSL certificate inspection. Changed launcher to use this root rather than the temp file. Added git checkout byte preservation and update script. Windows execution of revised launcher still pending; native engine unchanged.

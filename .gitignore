@@ -1,0 +1,15 @@
+# Local builds, private app/signing materials and generated archives
+.build-cache/
+.dub/
+**/bin/
+*.ipa
+*.mobileprovision
+*.p12
+*.p8
+*.key
+*.zip
+installs.json
+device.json
+policy-test.exe
+*.obj
+*.pdb
