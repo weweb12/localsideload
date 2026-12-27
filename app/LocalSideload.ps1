@@ -299,6 +299,8 @@ $timer.Add_Tick({
    $script:records=@($script:records|Where-Object {!($_.Bundle -eq $parts[2] -and $_.Device -eq $parts[3])})
    $script:records+= [pscustomobject]@{Team=$parts[1];Bundle=$parts[2];Device=$parts[3];IPA=$script:installPath;Hash=$script:installHash;RefreshBy=[DateTime]::UtcNow.AddDays(6).ToString('o')}
    try{Save-Records;Update-History}catch{$script:historyValid=$false;Set-Busy $false;$status.Text='Device reported success but history could not be saved. Do not reinstall; contact support.';return};$progress.Value=100;$status.Text='Installation reported complete. Open the app on iPhone and enable Developer Mode if requested.'
+  }elseif($script:lastError -like 'Provisioning.Finish.HTTP401*'){
+   $status.Text="Apple rejected machine provisioning before sign-in ($script:lastError). Stop and share only this code."
   }else{$status.Text="Installation not confirmed (exit $($r.ExitCode); $script:lastError). Check Apple sign-in/2FA, device trust, signing limits and app compatibility. No app was deliberately uninstalled."}
  }
 })

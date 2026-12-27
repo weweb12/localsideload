@@ -32,7 +32,16 @@ private void phase(int percentage, string message) {
 // The patched requests layer independently enforces Apple HTTPS endpoints,
 // certificate/hostname validation, zero redirects and the pinned CA bundle.
 private PlistDict checkedReply(Response response, string stage) {
-    requireField(response.code == 200, stage, "HTTP" ~ to!string(response.code));
+    if (response.code != 200) {
+        string suffix = ".Unreadable";
+        try {
+            auto errorBody = response.responseBody().data!string();
+            if (!errorBody.length) suffix = ".Empty";
+            else if (errorBody.length <= 1048576)
+                suffix = failureCode(cast(PlistDict) Plist.fromXml(errorBody));
+        } catch (Exception) {}
+        throw new LocalProvisionFailure(stage ~ ".HTTP" ~ to!string(response.code) ~ suffix);
+    }
     auto content = response.responseBody().data!string();
     requireField(content.length != 0 && content.length <= 1024 * 1024, stage, "BodySize");
     auto root = cast(PlistDict) Plist.fromXml(content);
@@ -79,6 +88,28 @@ private void checkAppleStatus(PlistDict dictionary, string stage) {
         catch (Exception) { throw new LocalProvisionFailure(stage ~ ".InvalidStatusCode"); }
     } else throw new LocalProvisionFailure(stage ~ ".InvalidStatusCode");
     requireField(numeric == 0, stage, "AppleStatus" ~ to!string(numeric));
+}
+
+// Only fixed field names and parsed integers may leave this function.
+private string failureCode(PlistDict root) {
+    if (root is null) return ".NonPlist";
+    auto reply = cast(PlistDict) optionalField(root, "Response");
+    foreach (node; [cast(PlistDict) optionalField(reply, "Status"), reply,
+                   cast(PlistDict) optionalField(root, "Status"), root]) {
+        foreach (key; ["ec", "errorCode", "hsc"]) {
+            auto field = optionalField(node, key);
+            auto num = cast(PlistUint) field;
+            auto str = cast(PlistString) field;
+            long n;
+            if (num !is null) n = cast(long) num.native();
+            else if (str !is null) {
+                try { n = to!long(str.native()); } catch (Exception) { continue; }
+            } else continue;
+            if (n != 0 && n >= -2147483648L && n <= 2147483647L)
+                return "." ~ key ~ "." ~ to!string(n);
+        }
+    }
+    return ".NoCode";
 }
 
 private string appleTime() {
@@ -166,6 +197,9 @@ int testLocalProvisioning() {
     import requests.local_policy : testLocalEndpointPolicy;
     testLocalEndpointPolicy();
     writeln("LOCAL_CHECK|endpoint-policy-tests-ok"); stdout.flush();
+    requireField(failureCode(dict("Response", dict("Status", dict("ec", "-123", "em", "private")))) == ".ec.-123", "Test", "NestedCode");
+    requireField(failureCode(dict("ec", "private")) == ".NoCode", "Test", "UnsafeCode");
+    requireField(failureCode(null) == ".NonPlist", "Test", "NonPlist");
     auto fixture = dict("urls", dict("midStartProvisioning", "https://gsa.apple.com/start",
         "midFinishProvisioning", "https://gsa.apple.com/finish"));
     auto root = cast(PlistDict) Plist.fromXml(fixture.toXml());
