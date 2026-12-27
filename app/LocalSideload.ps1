@@ -146,7 +146,7 @@ function Save-Records{
  Move-Item -LiteralPath $tmp -Destination $stateFile -Force
 }
 $form=New-Object Windows.Forms.Form
-$form.Text='LocalSideload 0.2.4 | Windows to iPhone';$form.Size=New-Object Drawing.Size(850,650);$form.MinimumSize=New-Object Drawing.Size(850,650);$form.StartPosition='CenterScreen';$form.BackColor=[Drawing.Color]::FromArgb(18,25,38);$form.ForeColor=[Drawing.Color]::White;$form.Font=New-Object Drawing.Font('Segoe UI',11)
+$form.Text='LocalSideload 0.2.4 (401 diagnostic) | Windows to iPhone';$form.Size=New-Object Drawing.Size(850,650);$form.MinimumSize=New-Object Drawing.Size(850,650);$form.StartPosition='CenterScreen';$form.BackColor=[Drawing.Color]::FromArgb(18,25,38);$form.ForeColor=[Drawing.Color]::White;$form.Font=New-Object Drawing.Font('Segoe UI',11)
 function Label($text,$x,$y,$w,$h){$c=New-Object Windows.Forms.Label;$c.Text=$text;$c.SetBounds($x,$y,$w,$h);$form.Controls.Add($c);$c}
 function Button($text,$x,$y,$w,$h){$c=New-Object Windows.Forms.Button;$c.Text=$text;$c.SetBounds($x,$y,$w,$h);$c.FlatStyle='Flat';$c.BackColor=[Drawing.Color]::FromArgb(37,99,235);$c.ForeColor=[Drawing.Color]::White;$form.Controls.Add($c);$c}
 $title=Label 'LocalSideload' 24 18 790 38;$title.Font=New-Object Drawing.Font('Segoe UI Semibold',23)
