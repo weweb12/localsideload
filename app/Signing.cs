@@ -24,6 +24,8 @@ sealed record Profile(byte[] Raw, byte[] Xml, string Team, DateTimeOffset Expire
     static readonly X509Certificate2 Root = Resource("root.cer","b0b1730ecbc7ff4505142c49f1295e6eda6bcaed7e2c68c5be91b5a11001f024");
     static readonly X509Certificate2 Intermediate = Resource("wwdr.cer","dcf21878c77f4198e4b4614f03d696d89c66c66008d4244e1b99161aac91601f");
 
+    internal static void CheckDevelopmentChain(X509Certificate2 leaf) => Chain(leaf,null);
+
     static void Chain(X509Certificate2 leaf, X509Certificate2Collection? extra) {
         using var chain = new X509Chain();
         var policy = chain.ChainPolicy;

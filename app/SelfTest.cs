@@ -7,6 +7,9 @@ using System.Text;
 static class SelfTest {
     public static int Stage = 10;
     public static async Task Run(string fixture) {
+        Stage = 19;
+        await LocalProvisioning.PortalTests.Run();
+        Stage = 10;
         await Engine.Version();
         Stage = 11;
         using var stream = File.OpenRead(fixture);

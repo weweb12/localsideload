@@ -21,11 +21,36 @@ def verify():
             for forbidden in ['import requests','import server.', 'import provision;', 'apple-identity.exe',
                               'icloud_main','authkitwin.dll','coreadi.dll','httpclient','invoke-webrequest',
                               'invoke-restmethod','instproxy_uninstall(handle', 'exportparameters(true)']:
+                if path == root/'app/Check-PC.ps1' and forbidden in {'icloud_main','authkitwin.dll','coreadi.dll'}:
+                    continue
+                if path == root/'app/Provisioning/DeveloperServices.cs' and forbidden == 'httpclient':
+                    continue
                 assert forbidden not in src, (path,forbidden)
+    verify_provisioning_source()
     workflow = (root/'.github/workflows/windows.yml').read_text()
     assert 'on:\n  workflow_dispatch:\npermissions:\n  contents: read' in workflow
     assert 'push:' not in workflow and 'pull_request:' not in workflow
     print('PASS runtime digests, signing resources, source and workflow guardrails')
+
+def verify_provisioning_source():
+    import re
+    app = root/'app'
+    transport = (app/'Provisioning/DeveloperServices.cs').read_text()
+    urls = set(re.findall(r'https?://[^/\"\s]+',transport))
+    assert urls == {'https://developerservices2.apple.com'}, urls
+    for option in ('AllowAutoRedirect=false','UseCookies=false','UseProxy=false','UseDefaultCredentials=false'):
+        assert option in transport, option
+    assert 'ServerCertificateCustomValidationCallback' not in transport
+    assert 'Application.Run(new Window());' in (app/'Program.cs').read_text()
+    assert 'public Window(IPersonalSession? authorizedSession=null)' in (app/'Program.cs').read_text()
+    providers = [p for p in app.rglob('*.cs') if re.search(r'class\s+\w+\s*:\s*IPersonalSession',p.read_text())]
+    assert providers == [app/'Provisioning/PortalTests.cs'], providers
+    assert 'LocalProvisioning.PortalTests.Run()' in (app/'SelfTest.cs').read_text()
+    enroll = (app/'Provisioning/PersonalTeam.cs').read_text()
+    assert 'CngExportPolicies.None' in enroll
+    for op in ('revokeDevelopmentCert','deleteDevice','deleteAppId'):
+        assert op not in enroll and op not in transport
+    print('PASS Apple-only experimental route, no live provider, no automatic revocation')
 
 def macho(kind):
     def segment(name,offset,size):

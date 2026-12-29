@@ -1,6 +1,7 @@
 using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
+using LocalProvisioning;
 
 sealed class Window : Form {
     readonly ComboBox phones = new() {DropDownStyle=ComboBoxStyle.DropDownList};
@@ -8,8 +9,10 @@ sealed class Window : Form {
     readonly Label status = new() {ForeColor=Color.LightCyan};
     readonly Panel controls = new();
     bool busy;
-    public Window() {
-        Text="LocalSideload 0.3.1   |   Windows to iPhone";
+    readonly IPersonalSession? personal;
+    public Window(IPersonalSession? authorizedSession=null) {
+        personal=authorizedSession;
+        Text="LocalSideload 0.3.1 research   |   Windows to iPhone";
         Font = new Font("Segoe UI",10);
         BackColor=Color.FromArgb(18,27,40);
         ForeColor=Color.White;
@@ -41,7 +44,7 @@ sealed class Window : Form {
         }
         Add(new Label{Text="LocalSideload",Font=new Font("Segoe UI Semibold",18)},24,12,390,42);
         Add(new Label{Text="Apple Devices   "+(Environment.GetEnvironmentVariable("LS_APPLE_VERSION")??"not reported"),TextAlign=ContentAlignment.MiddleRight},400,16,338);
-        Add(new Label{Text="Local USB installation. No Apple ID prompt. This build cannot issue or renew profiles."},24,60,714);
+        Add(new Label{Text="Local USB installation. Windows Personal Team sign-in is unavailable in this build."},24,60,714);
         Add(phones,24,98,518);
         ButtonAt("Detect iPhone",550,93,188,Scan);
         FileRow(ipa,"1   Select your iOS app","iOS app|*.ipa",145);
@@ -100,20 +103,40 @@ sealed class Window : Form {
         var embedded = Profile.Inspect(zip);
         using var engine = new Engine("prepare",ipa.Text);
         var bundle = await engine.Bundle();
-        if (!sign && embedded==null) throw new Problem(bundle+" needs signing. Supply an Apple development profile for this iPhone and a matching private key. Apple Devices handles USB only.");
+        bool needsProfile = !sign && embedded==null;
+        if (needsProfile && personal==null)
+            throw new Problem(bundle+" needs an Apple development profile. Personal Team sign-in from Windows is unavailable in this build.");
         Problem.Require(device.Length!=0,"Connect the target phone to check profile eligibility for "+bundle+".");
-        var p = Profile.Verify(sign?Profile.ReadFile(profile.Text,4194304):embedded!, bundle,device);
-        var info = bundle+"   /   "+p.Team+"   /   profile expires "+p.Expires.ToLocalTime().ToString("g");
         var folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"LocalSideload","receipts-031");
-        var receipt = Path.Combine(folder,Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(device+"|"+p.Team+"|"+bundle)))+".txt");
+        string Receipt(string team) => Path.Combine(folder,Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(device+"|"+team+"|"+bundle)))+".txt");
         bool update=mode=="UPDATE";
+        bool Consent(Plan change) {
+            if (update && !File.Exists(Receipt(change.Team))) return false;
+            var changes = new List<string>();
+            if (change.CreateCertificate) changes.Add("Request a new development certificate");
+            if (change.AddDevice) changes.Add("Register this iPhone");
+            if (change.AddApp) changes.Add("Register this app ID");
+            changes.Add("Request a signed profile");
+            return MessageBox.Show(this,
+                "Personal Team "+change.Team+" / "+change.Bundle+" / phone ending "+change.Device[^4..]+"\n\n"+
+                string.Join("\n",changes)+"\n\nThis can consume free slots. Registrations may remain if installation fails. Continue?",
+                Text,MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)==DialogResult.Yes;
+        }
+        // Inspection must not reach account services or create a persistent key.
+        if (needsProfile && mode=="CHECK") throw new Problem("Unsigned IPA. Check only does not request an Apple profile.");
+        using var deadline=new CancellationTokenSource(TimeSpan.FromMinutes(3));
+        using var obtained=needsProfile
+            ? await PersonalTeam.Request(personal!,bundle,device,Consent,deadline.Token) : null;
+        var p=obtained?.Profile ?? Profile.Verify(sign?Profile.ReadFile(profile.Text,4194304):embedded!,bundle,device);
+        var info = bundle+"   /   "+p.Team+"   /   profile expires "+p.Expires.ToLocalTime().ToString("g");
+        var receipt=Receipt(p.Team);
         Problem.Require(!update || File.Exists(receipt), "Missing a matching device, team and bundle receipt from 0.3.1. Update blocked.");
         if (mode!="CHECK" && MessageBox.Show(this, info+"\n\n"+(update?"Update in place? Back up important app data first.":"Install as a new app?")+
             "\nOnly proceed with an IPA you trust.",Text,MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)!=DialogResult.Yes)
             throw new OperationCanceledException();
-        status.Text=sign?"Signing a temporary copy with the local identity...":"Checking the embedded profile...";
+        status.Text=(sign || obtained!=null)?"Signing a temporary copy with the local identity...":"Checking the embedded profile...";
         using (var cert = sign?p.Identity(key.Text,key.Text.Length>0?Password():null):null)
-            await engine.Prepare(p,cert);
+            await engine.Prepare(p,obtained?.Identity ?? cert);
         if (mode=="CHECK") {
             await engine.CheckOnly();
             status.Text=info+"\n"+(sign?"Local signing completed on a temporary copy.":"Embedded profile verified. iOS still needs to validate the app signature.")+" Nothing installed.";

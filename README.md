@@ -1,6 +1,6 @@
-# LocalSideload 0.3.1 for Windows x64
+# LocalSideload 0.3.1 Personal Team research preview
 
-Experimental offline USB installer and local development signer. This is a source branch for manual validation. See [Start here](START-HERE.md), [Build](BUILD.md), [Tests](TESTS.md) and [Security](SECURITY.md).
+Experimental offline USB installer and local development signer. The Personal Team branch also contains a disabled developer-service prototype and simulated tests. Read [FREE-PROVISIONING.md](FREE-PROVISIONING.md) before building. This is a source branch for manual validation. See [Start here](START-HERE.md), [Build](BUILD.md), [Tests](TESTS.md) and [Security](SECURITY.md).
 
 Keep the Apple Devices app installed. It supplies Windows device connectivity. LocalSideload detects the package version and uses the USB connection through libimobiledevice. It does not load private Apple Devices DLLs or require iCloud, iTunes, an Android runtime, a sideloading service, or an Apple password.
 

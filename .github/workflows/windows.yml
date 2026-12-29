@@ -1,10 +1,10 @@
-name: LocalSideload 0.3.1 for Windows
+name: LocalSideload 0.3.1 Personal Team preview
 on:
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: windows-local-031
+  group: personal-team-research
   cancel-in-progress: false
 jobs:
   build:
@@ -22,6 +22,8 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
+      - name: Test experimental Personal Team operations without a real account
+        run: dotnet run --project tests/ProvisioningTests.csproj -c Release
       - name: Compile Windows UI and offline profile checks
         shell: pwsh
         run: dotnet publish app/LocalSideload.csproj -c Release -o .build-cache/ui
@@ -38,7 +40,7 @@ jobs:
         id: package
         uses: actions/upload-artifact@v4
         with:
-          name: LocalSideload-0.3.1-win-x64
+          name: LocalSideload-0.3.1-personal-team-preview-win-x64
           path: .build-cache/portable/
           if-no-files-found: error
           retention-days: 2
