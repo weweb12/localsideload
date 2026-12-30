@@ -21,16 +21,37 @@ def verify():
             for forbidden in ['import requests','import server.', 'import provision;', 'apple-identity.exe',
                               'icloud_main','authkitwin.dll','coreadi.dll','httpclient','invoke-webrequest',
                               'invoke-restmethod','instproxy_uninstall(handle', 'exportparameters(true)']:
-                if path == root/'app/Check-PC.ps1' and forbidden in {'icloud_main','authkitwin.dll','coreadi.dll'}:
+                if path in {root/'app/Check-PC.ps1', root/'app/Inspect-AppleDevicesAuth.ps1'} and forbidden in {'icloud_main','authkitwin.dll','coreadi.dll'}:
                     continue
                 if path == root/'app/Provisioning/DeveloperServices.cs' and forbidden == 'httpclient':
                     continue
                 assert forbidden not in src, (path,forbidden)
     verify_provisioning_source()
+    verify_static_diagnostics()
     workflow = (root/'.github/workflows/windows.yml').read_text()
     assert 'on:\n  workflow_dispatch:\npermissions:\n  contents: read' in workflow
     assert 'push:' not in workflow and 'pull_request:' not in workflow
     print('PASS runtime digests, signing resources, source and workflow guardrails')
+
+def verify_static_diagnostics():
+    # File names are permitted for inventory only. Do not permit DLL invocation,
+    # dynamic code evaluation, process spawning, network, credential access or
+    # permission changes in either of the static diagnostics.
+    app = root/'app'
+    for name in ('Check-PC.ps1', 'Inspect-AppleDevicesAuth.ps1'):
+        src = (app/name).read_text().lower()
+        for forbidden in ('add-type','dllimport','loadlibrary','getprocaddress',
+                          'nativeLibrary.load'.lower(),'invoke-expression','[scriptblock]',
+                          'start-process','invoke-webrequest','invoke-restmethod','curl.exe',
+                          'httpclient','https://','http://','get-credential','read-host',
+                          'set-acl','takeown','icacls','set-executionpolicy','set-itemproperty',
+                          'remove-item','new-item','set-content','out-file'):
+            assert forbidden not in src, (name,forbidden)
+    probe = (app/'Inspect-AppleDevicesAuth.ps1').read_text()
+    for expected in ('AppleInc.AppleDevices','AppleInc.iTunes','nzyj5cx40ttqa',
+                     'ReparsePoint','SelfTestOnly','Test-PeParser','ReadAllBytes'):
+        assert expected in probe, expected
+    print('PASS static Apple package inventory source guardrails')
 
 def verify_provisioning_source():
     import re
