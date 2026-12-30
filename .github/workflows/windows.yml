@@ -19,6 +19,9 @@ jobs:
           persist-credentials: false
       - name: Verify source and runtime inputs
         run: python tests/check.py
+      - name: Test static PE inventory parser without Apple components
+        shell: powershell
+        run: .\app\Inspect-AppleDevicesAuth.ps1 -SelfTestOnly
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
