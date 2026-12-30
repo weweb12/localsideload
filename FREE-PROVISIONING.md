@@ -1,6 +1,6 @@
 # Personal Team research branch
 
-Status as of December 29, 2026 — post-authentication developer workflow prototype. No verified Windows Personal Team sign-in provider. This branch is not ready to sign a user's unsigned IPA without existing signing material.
+Status as of December 30, 2026 — post-authentication developer workflow prototype. No verified Windows Personal Team sign-in provider. This branch is not ready to sign a user's unsigned IPA without existing signing material.
 
 ## Findings
 
@@ -9,6 +9,24 @@ Status as of December 29, 2026 — post-authentication developer workflow protot
 - [Sideloadly's changelog](https://sideloadly.io/changelog.html) describes local iTunes authentication data and a newer built-in alternative. Its [setup page](https://sideloadly.io/) still lists desktop iTunes and iCloud for Windows. Its [privacy policy](https://sideloadly.io/privacy.html) separately describes optional remote authentication data. Public documentation is insufficient to independently implement its proprietary local method for Apple Devices.
 - An [isideload issue](https://github.com/nab138/isideload/issues/27) reported successful Windows signing in October using classic iCloud components. That is community evidence for a particular setup, not validation of the current Apple Devices package.
 - A [November SideStore issue](https://github.com/SideStore/SideStore/issues/1745) describes the same -29003 failure during Android-based machine provisioning. This agrees with the failure observed before LocalSideload's Apple sign-in. A public or self-hosted relay is not part of this project.
+
+## December 30, 2026 — tested Apple Devices capability inventory
+
+The user successfully ran `app/Inspect-AppleDevicesAuth.ps1` in Windows PowerShell 5.1 against the x64 Microsoft Store Apple Devices package version 1.1795.14600.0 (package status Ok). The read-only PE inspection reported:
+
+| Library | Version | Architecture | Named / total exports |
+| --- | --- | --- | --- |
+| AuthKitWin.dll | 1.0.349.1 | x64 | 96 / 96 |
+| CoreADI.dll | 7.2.0 | x64 | 2 / 2 |
+| CoreADI64.dll | 7.2.0 | x64 | 2 / 2 |
+| AppleMediaServicesKit.dll | 2026.42.4 | x64 | 2 / 2 |
+| MobileDevice.dll | 1860.49.2.1 | x64 | 586 / 586 |
+
+AOSKit.dll and iCloud_main.dll were not visible at the package root. The AuthKit library exposes a C++ symbol named AKValidateAppleIDCredentials and developer-mode authentication key; these are evidence of native account authentication capability, **not** evidence of a callable or supported API for obtaining a Personal Team developer session. MobileDevice exports include AMDeviceCopyProvisioningProfiles (device-side profile enumeration) and connection functions. None establishes an ability to issue new Apple-signed profiles. No DLL was loaded, no credentials accessed, no Apple requests made, no profile issued, and no IPA installed by the diagnostic.
+
+A new potential first-party-only fallback: [AltStore's documentation repository](https://github.com/altstoreio/FAQ/blob/main/altstore-world/how-to-install-altstore-windows.md) now specifies Microsoft Store iTunes and says iCloud is no longer required. Its older published FAQ still lists desktop iTunes and iCloud. [Recent Windows reports](https://github.com/altstoreio/AltStore/issues/1906) show failures as well as successful configurations. This suggests investigating current official iTunes as an optional local component, not adopting AltStore, a third-party relay, a legacy installer, or assuming the newer method works on this PC. Apple's [Windows app download guidance](https://support.apple.com/118290) documents both current Apple Devices and Microsoft Store iTunes. Do not alter the user's existing Apple Devices installation. An additional first-party app requires the user's decision.
+
+Release gate remains unchanged: identify a supported or sufficiently verified local authentication interface; independently prove the authenticated Apple session can identify the free Personal Team; acquire and validate an Apple-issued profile; only then test signing/USB installation and refresh. Avoid guessing private ABI or collecting account secrets. No CI or installation is justified by static export evidence alone.
 
 ## Implementation
 
