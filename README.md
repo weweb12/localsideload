@@ -19,3 +19,7 @@ Keep the Apple Devices app installed. It supplies Windows device connectivity. L
 Test only with trusted, personally built, simple iOS development IPAs. One app, no extensions, no encrypted content, no wildcard app IDs. Local signing targets single-slice arm64, RSA 2048, Apple WWDR G3, and simple entitlements. Apps requiring complex capabilities, extra provisioning profiles or different signing chains may fail. iOS decides whether the app can be installed and launched. The pre-signed path checks the profile and presence of signature resources, without validating every executable signature locally.
 
 The active build is defined by engine/sideloader/dub.json and app/LocalSideload.csproj. Unused upstream UI and HTTP library sources are historical references only. Their instructions are not applicable to this build. See [notices](licenses/NOTICE.md).
+
+## Optional Apple connectivity diagnostic
+
+On the research branch, `Check-Apple-Connection.cmd` tests direct Apple HTTPS without passwords, additional installations, certificate store changes or any signing request. Its scoped GSA trust check addresses the diagnosed Windows root error, not free account authentication. Free provisioning is still unavailable for an unsigned IPA without signing material. See [tests](TESTS.md) for what has and has not been verified.

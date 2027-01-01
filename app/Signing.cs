@@ -75,7 +75,7 @@ sealed record Profile(byte[] Raw, byte[] Xml, string Team, DateTimeOffset Expire
         return data;
     }
 
-    public static Profile Verify(byte[] bytes, string bundle, string device) {
+    public static Profile Verify(byte[] bytes, string bundle, string device, bool requireFreeDevelopment=false) {
         var cms = new SignedCms();
         cms.Decode(bytes);
         Problem.Require(cms.SignerInfos.Count == 1 && !cms.Detached && cms.ContentInfo.ContentType.Value == "1.2.840.113549.1.7.1", "Invalid profile envelope.");
@@ -85,10 +85,10 @@ sealed record Profile(byte[] Raw, byte[] Xml, string Team, DateTimeOffset Expire
         Chain(signer, cms.Certificates);
         Problem.Require(Regex.IsMatch(signer.GetNameInfo(X509NameType.SimpleName,false),
             @"^Apple (iPhone OS |iOS )?Provisioning Profile Signing( \([^)]+\))?\z"), "Unrecognized Apple profile signer.");
-        return Parse(bytes, cms.ContentInfo.Content, bundle, device);
+        return Parse(bytes, cms.ContentInfo.Content, bundle, device, requireFreeDevelopment);
     }
 
-    internal static Profile Parse(byte[] raw, byte[] content, string bundle, string device) {
+    internal static Profile Parse(byte[] raw, byte[] content, string bundle, string device, bool requireFreeDevelopment=false) {
         using var reader = XmlReader.Create(new MemoryStream(content),new XmlReaderSettings {
             DtdProcessing = DtdProcessing.Ignore, XmlResolver = null, MaxCharactersInDocument=4194304
         });
@@ -110,8 +110,18 @@ sealed record Profile(byte[] Raw, byte[] Xml, string Team, DateTimeOffset Expire
         Problem.Require(Regex.IsMatch(team,@"^[A-Z0-9]{10}\z") &&
             Field(Field(map,"Entitlements","dict"),"application-identifier","string").Value==team+"."+bundle,
             "Profile must match the exact team and app ID for "+bundle+". Wildcards are unsupported.");
-        Problem.Require(Field(map,"ProvisionedDevices","array").Elements("string").Any(d =>
+        var profileDevices=Field(map,"ProvisionedDevices","array").Elements("string").ToArray();
+        Problem.Require(profileDevices.Any(d =>
             string.Equals(d.Value, device, StringComparison.OrdinalIgnoreCase)), "This profile does not include the selected iPhone.");
+        if (requireFreeDevelopment) {
+            var created=DateTimeOffset.Parse(Field(map,"CreationDate","date").Value,CultureInfo.InvariantCulture);
+            Problem.Require(created<=DateTimeOffset.UtcNow.AddMinutes(5) &&
+                expires>created && expires-created<=TimeSpan.FromDays(7),
+                "Profile does not have the expected free Personal Team lifetime.");
+            var debug=Field(Field(map,"Entitlements","dict"),"get-task-allow","true");
+            Problem.Require(!debug.HasElements && debug.Value.Length==0 && profileDevices.Length is >=1 and <=3,
+                "Expected a free development profile with at most three devices.");
+        }
         var certs = Field(map,"DeveloperCertificates","array").Elements("data").Select(x=>Convert.FromBase64String(x.Value)).ToArray();
         Problem.Require(certs.Length > 0, "No signing certificates in profile.");
         return new Profile(raw,content,team,expires,certs);

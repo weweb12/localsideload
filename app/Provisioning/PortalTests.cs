@@ -24,7 +24,7 @@ internal static class PortalTests {
         throw new InvalidOperationException("An invalid operation was accepted.");
     }
     sealed class MockApple : HttpMessageHandler {
-        public bool Full,Redirect,WrongTeam,Registered,WrongKey,Failure;
+        public bool Full,Redirect,WrongTeam,Registered,WrongKey,Failure,UnknownQuota,OtherQuota,InvalidAvailability,DeviceLimit;
         public int Requests,Changes,KeyCreates;
         public RSA? LocalKey;
         public byte[]? Issued;
@@ -56,12 +56,15 @@ internal static class PortalTests {
                     fields="<key>teams</key><array><dict><key>teamId</key><string>"+(WrongTeam?"OTHER":Team)+"</string></dict></array>";
                     break;
                 case "listDevices.action":
-                    fields="<key>devices</key><array>"+(Registered?DeviceDict:"")+"</array>";
+                    fields="<key>devices</key><array>"+(Registered?DeviceDict:"")+
+                        (DeviceLimit?string.Concat(Enumerable.Range(1,3).Select(i=>
+                        "<dict><key>deviceNumber</key><string>"+i.ToString().PadLeft(40,'0')+"</string></dict>")):"")+"</array>";
                     break;
                 case "listAppIds.action":
                     fields="<key>appIds</key><array>"+(Registered?
                         "<dict><key>appIdId</key><string>ABC</string><key>identifier</key><string>"+Bundle+"</string></dict>":"")+
-                        "</array><key>availableQuantity</key><integer>"+(Full?0:1)+"</integer>";
+                        "</array>"+(UnknownQuota?"":"<key>maxQuantity</key><integer>"+(OtherQuota?100:10)+"</integer>")+
+                        "<key>availableQuantity</key><integer>"+(InvalidAvailability?11:Full?0:1)+"</integer>";
                     break;
                 case "listAllDevelopmentCerts.action":
                     fields="<key>certificates</key><array>"+(Issued==null?"":"<dict><key>certContent</key><data>"+
@@ -112,7 +115,9 @@ internal static class PortalTests {
             Check(result.profile.SequenceEqual(new byte[]{1,2,3}) && result.certificate.SequenceEqual(handler.Issued!));
         }
         foreach (var test in new[]{new MockApple {Full=true},new MockApple{WrongTeam=true},
-                new MockApple{Redirect=true},new MockApple{Failure=true}}) {
+                new MockApple{Redirect=true},new MockApple{Failure=true},
+                new MockApple{UnknownQuota=true},new MockApple{OtherQuota=true},
+                new MockApple{InvalidAvailability=true},new MockApple{DeviceLimit=true}}) {
             await Reject(()=>Attempt(test,true));
             Check(test.Changes==0 && test.KeyCreates==0 && (!(test.Redirect||test.Failure) || test.Requests==1));
         }
@@ -135,6 +140,32 @@ internal static class PortalTests {
         foreach (var invalid in new[]{"","<key>resultCode</key><integer>-1</integer>",
              "<key>resultCode</key><integer>0</integer><key>resultCode</key><integer>0</integer>"})
             await Reject(()=>Task.FromResult(Plists.Parse(Encoding.UTF8.GetBytes("<plist><dict>"+invalid+"</dict></plist>"))));
+        // Parse-only tests isolate lifetime and entitlement policy. Production
+        // always calls Verify (signed CMS) before accepting any parsed profile.
+        byte[] FreeProfile(TimeSpan lifetime,bool debug,int phones=1) {
+            var created=DateTimeOffset.UtcNow.AddHours(-1);
+            var dates=(created.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ"),
+                (created+lifetime).UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ"));
+            var devices="<string>"+Device+"</string>"+string.Concat(
+                Enumerable.Range(1,phones-1).Select(i=>"<string>"+i.ToString().PadLeft(40,'0')+"</string>"));
+            return Encoding.UTF8.GetBytes($"""
+                <plist><dict>
+                <key>TeamIdentifier</key><array><string>{Team}</string></array>
+                <key>CreationDate</key><date>{dates.Item1}</date>
+                <key>ExpirationDate</key><date>{dates.Item2}</date>
+                <key>Entitlements</key><dict><key>application-identifier</key><string>{Team}.{Bundle}</string>
+                <key>get-task-allow</key>{(debug?"<true/>":"<false/>")}</dict>
+                <key>ProvisionedDevices</key><array>{devices}</array>
+                <key>DeveloperCertificates</key><array><data>AQID</data></array>
+                </dict></plist>
+                """);
+        }
+        var valid=FreeProfile(TimeSpan.FromDays(7),true);
+        Check(Profile.Parse(valid,valid,Bundle,Device,requireFreeDevelopment:true).Team==Team);
+        foreach (var invalid in new[]{FreeProfile(TimeSpan.FromDays(8),true),
+                FreeProfile(TimeSpan.FromDays(7),false),FreeProfile(TimeSpan.FromDays(7),true,4)}) {
+            await Reject(()=>Task.FromResult(Profile.Parse(invalid,invalid,Bundle,Device,requireFreeDevelopment:true)));
+        }
         // The mock profile is never valid signing material.
         try { _=Profile.Verify(new byte[]{1,2,3},Bundle,Device); }
         catch (CryptographicException) { return; }

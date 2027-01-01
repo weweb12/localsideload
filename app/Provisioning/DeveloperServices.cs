@@ -128,9 +128,17 @@ internal static class Plists {
         Problem.Require(items.Length<=1024 && items.All(i=>i.Name=="dict"),"Invalid list from Apple.");
         return items;
     }
-    internal static void RequireAppSlot(XElement map) {
+    // Historical listAppIds exposes maxQuantity / availableQuantity. The
+    // documented free Personal Team limit is ten App IDs; absent or different
+    // limits are deliberately inconclusive, not permission to proceed.
+    internal static int RequirePersonalAppQuota(XElement map) {
+        var max=Find(map,"maxQuantity");
         var qty=Find(map,"availableQuantity");
-        Problem.Require(qty?.Name=="integer" && int.TryParse(qty.Value,out int count) && count>0,
-            "No free App ID slot confirmed. No registration attempted.");
+        Problem.Require(max?.Name=="integer" && int.TryParse(max.Value,out int cap) && cap==10,
+            "Free Personal Team App ID limit not confirmed. No registration attempted.");
+        int count=-1;
+        Problem.Require(qty?.Name=="integer" && int.TryParse(qty.Value,out count) && count is >=0 and <=10,
+            "Free App ID availability not confirmed. No registration attempted.");
+        return count;
     }
 }

@@ -28,6 +28,7 @@ def verify():
                 assert forbidden not in src, (path,forbidden)
     verify_provisioning_source()
     verify_static_diagnostics()
+    verify_connection_diagnostic()
     workflow = (root/'.github/workflows/windows.yml').read_text()
     assert 'on:\n  workflow_dispatch:\npermissions:\n  contents: read' in workflow
     assert 'push:' not in workflow and 'pull_request:' not in workflow
@@ -53,6 +54,26 @@ def verify_static_diagnostics():
         assert expected in probe, expected
     print('PASS static Apple package inventory source guardrails')
 
+def verify_connection_diagnostic():
+    # This separate script is the only opt-in live read-only connection probe.
+    # Pin must be the same verified repository root used by the signer.
+    import re
+    probe = (root/'app/Test-AppleConnection.ps1').read_text()
+    lower = probe.lower()
+    assert set(re.findall(r'https?://[^\'\s]+',probe)) == {
+        'https://gsa.apple.com/grandslam/GsService2/lookup',
+        'https://developerservices2.apple.com/'}
+    for required in ('B0B1730ECBC7FF4505142C49F1295E6EDA6BCAED7E2C68C5BE91B5A11001F024',
+                     'Test-RootPin $der', "if ($SelfTestOnly) { return }", "'--cacert'",
+                     "'-q'", "'--noproxy'", "'--proto'", "GetTempFileName()"):
+        assert required in probe, required
+    for forbidden in ('--insecure','--ssl-no-revoke','--location','--user','--header','--data',
+                      'import-certificate','certutil','get-credential','read-host','invoke-expression',
+                      'start-process','invoke-webrequest','invoke-restmethod','add-type'):
+        assert forbidden not in lower, forbidden
+    assert 'Test-AppleConnection.ps1' in (root/'Check-Apple-Connection.cmd').read_text()
+    print('PASS scoped Apple connection diagnostic source guardrails')
+
 def verify_provisioning_source():
     import re
     app = root/'app'
@@ -69,6 +90,8 @@ def verify_provisioning_source():
     assert 'LocalProvisioning.PortalTests.Run()' in (app/'SelfTest.cs').read_text()
     enroll = (app/'Provisioning/PersonalTeam.cs').read_text()
     assert 'CngExportPolicies.None' in enroll
+    assert 'RequirePersonalAppQuota(apps)' in enroll and 'requireFreeDevelopment:true' in enroll
+    assert 'devices.Length<=3' in enroll
     for op in ('revokeDevelopmentCert','deleteDevice','deleteAppId'):
         assert op not in enroll and op not in transport
     print('PASS Apple-only experimental route, no live provider, no automatic revocation')

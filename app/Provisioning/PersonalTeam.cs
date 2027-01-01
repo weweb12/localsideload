@@ -42,7 +42,7 @@ internal static class PersonalTeam {
         string team=session.PersonalTeam;
         using var portal=new ApplePortal(session);
         var (profileData,certData)=await Enroll(portal,team,bundle,device,confirm,TeamKeys.Open,Profile.CheckDevelopmentChain,ct);
-        var profile=Profile.Verify(profileData,bundle,device);
+        var profile=Profile.Verify(profileData,bundle,device,requireFreeDevelopment:true);
         Problem.Require(profile.Team==team && profile.Certificates.Any(c=>c.SequenceEqual(certData)),
             "Apple returned an unrelated profile or certificate.");
         using var key=TeamKeys.Open(team,false) ?? throw new Problem("Local signing key missing.");
@@ -68,6 +68,8 @@ internal static class PersonalTeam {
         Problem.Require(teams.Count(t=>Text(t,"teamId")==team)==1,"The selected Personal Team is unavailable.");
         var devices=List(await Call(Operation.Devices),"devices");
         bool addDevice=!devices.Any(d=>Text(d,"deviceNumber").Equals(device,StringComparison.OrdinalIgnoreCase));
+        Problem.Require(devices.Length<=3 && (!addDevice || devices.Length<3),
+            "Free Personal Team device limit cannot be satisfied. No registration attempted.");
         string? FindApp(XElement result) {
             var matches=List(result,"appIds").Where(a=>Text(a,"identifier")==bundle).ToArray();
             Problem.Require(matches.Length<=1,"Ambiguous App ID.");
@@ -75,7 +77,8 @@ internal static class PersonalTeam {
         }
         var apps=await Call(Operation.Apps);
         var appId=FindApp(apps);
-        if (appId==null) RequireAppSlot(apps);
+        int freeSlots=RequirePersonalAppQuota(apps);
+        Problem.Require(appId!=null || freeSlots>0,"No free App ID slot confirmed. No registration attempted.");
         using var existing=keys(team,false);
         async Task<byte[]?> Lookup(RSA? local) {
             var entries=List(await Call(Operation.Certificates),"certificates");
@@ -116,7 +119,9 @@ internal static class PersonalTeam {
         }
         if (appId==null) {
             await Call(Operation.AddApp,new() {["identifier"]=bundle,["name"]="LocalSideload "+bundle.Replace('.',' ')});
-            appId=FindApp(await Call(Operation.Apps))??throw new Problem("App ID was not confirmed.");
+            var updatedApps=await Call(Operation.Apps);
+            _=RequirePersonalAppQuota(updatedApps);
+            appId=FindApp(updatedApps)??throw new Problem("App ID was not confirmed.");
         }
         var resultProfile=await Call(Operation.Profile,new() {["appIdId"]=appId});
         var raw=Data(Field(resultProfile,"provisioningProfile","dict"),"encodedProfile");
