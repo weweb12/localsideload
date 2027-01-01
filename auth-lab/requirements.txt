@@ -1,0 +1,2 @@
+# Build/runtime dependency for the independent experimental Python host.
+cryptography==50.0.0

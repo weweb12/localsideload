@@ -1,0 +1,348 @@
+# SPDX-License-Identifier: GPL-3.0-only
+"""Offline protocol tests. Synthetic Apple service and synthetic ADI only."""
+import base64
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import plistlib
+import tempfile
+import unittest
+from unittest.mock import patch
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.padding import PKCS7
+import auth_provider as a
+
+USER = "fixture@example.invalid"
+PASSWORD = "synthetic-password-not-an-account"
+ADS = "123456789"
+TOKEN = "fake-developer-token"
+IDMS = "fake-idms-token"
+KEY = bytes(range(32))
+SALT = bytes(range(16))
+CHALLENGE = bytes(range(15))
+TEAM = "FAKE123456"
+URLS = {
+    "midStartProvisioning": "https://gsa.apple.com/mock/start",
+    "midFinishProvisioning": "https://gsd.apple.com/mock/finish",
+    "gsService": "https://gsa.apple.com/mock/account",
+    "trustedDeviceSecondaryAuth": "https://gsa.apple.com/mock/tfa",
+    "validateCode": "https://gsa.apple.com/mock/verify",
+}
+
+
+# Independent server-side SRP computation; does NOT call Srp.proof or use
+# client private exponent. Uses verifier and server private exponent.
+def hash_parts(*v):
+    return hashlib.sha256(b"".join(v)).digest()
+
+
+def pb(value):
+    return value.to_bytes(256, "big")
+
+
+def unpadint(value):
+    return value.to_bytes((value.bit_length()+7)//8 or 1, "big")
+
+
+def encrypt_spd(session, fields):
+    key = hmac.new(session, b"extra data key:", hashlib.sha256).digest()
+    iv = hmac.new(session, b"extra data iv:", hashlib.sha256).digest()[:16]
+    padder = PKCS7(128).padder()
+    clear = plistlib.dumps(fields)
+    data = padder.update(clear)+padder.finalize()
+    enc = Cipher(algorithms.AES(key), modes.CBC(iv)).encryptor()
+    return enc.update(data)+enc.finalize()
+
+
+class FakeWorker:
+    def __init__(self):
+        self.stage = 0
+        self.sequence = 0
+        self.ops = []
+    def call(self, op, **kw):
+        self.ops.append(op)
+        if op == "start":
+            assert self.stage == 0 and kw["spim"] == a.b64(b"fixture-spim")
+            self.stage = 1
+            return {"ok": True, "cpim": a.b64(b"fixture-cpim")}
+        if op == "finish":
+            assert self.stage == 1 and kw == {"ptm": a.b64(b"fixture-ptm"),
+                "tk": a.b64(b"fixture-tk"), "routing": 12345}
+            self.stage = 2
+            return {"ok": True, "stage": "ready"}
+        assert op == "otp" and self.stage == 2
+        self.sequence += 1
+        return {"ok": True, "mid": a.b64(b"fixture-mid"),
+                "otp": a.b64(f"otp-{self.sequence}".encode()), "routing": 12345}
+
+
+class FakeApple:
+    def __init__(self, *, tfa=False, explicit=True, protocol="s2k", bad_proof=False,
+                 token_error=0, tamper_token=False, quota=10, invalid_bag=False,
+                 wrong_code=False, repeated_tfa=False):
+        self.tfa, self.explicit, self.protocol = tfa, explicit, protocol
+        self.bad_proof, self.token_error, self.tamper_token = bad_proof, token_error, tamper_token
+        self.quota, self.invalid_bag, self.wrong_code = quota, invalid_bag, wrong_code
+        self.repeated_tfa = repeated_tfa
+        self.verified = False
+        self.paths = []
+        self.seen_otp = set()
+    def _fresh(self, h):
+        otp = h["X-Apple-I-MD"]
+        assert otp not in self.seen_otp
+        self.seen_otp.add(otp)
+    def call(self, url, headers, data=None, *, developer=False, stage="Apple", expect_plist=True):
+        self.paths.append(stage)
+        a.endpoint(url, a.DEV_HOSTS if developer else a.GSA_HOSTS)
+        if url == a.LOOKUP:
+            urls = URLS.copy()
+            if self.invalid_bag: urls["midFinishProvisioning"] = "https://evil.invalid/finish"
+            return {"urls": urls}
+        if url == URLS["midStartProvisioning"]:
+            assert plistlib.loads(data)["Request"] == {}
+            return {"Response": {"Status": {"ec": 0}, "spim": a.b64(b"fixture-spim")}}
+        if url == URLS["midFinishProvisioning"]:
+            assert plistlib.loads(data)["Request"]["cpim"] == a.b64(b"fixture-cpim")
+            return {"Response": {"Status": {"ec": 0}, "ptm": a.b64(b"fixture-ptm"),
+                   "tk": a.b64(b"fixture-tk"), "X-Apple-I-MD-RINFO": "12345"}}
+        if url == URLS["trustedDeviceSecondaryAuth"]:
+            assert not expect_plist
+            self._fresh(headers)
+            return None
+        if url == URLS["validateCode"]:
+            self._fresh(headers)
+            assert headers["security-code"] == "123456"
+            assert headers["X-Apple-Identity-Token"] == a.b64(f"{ADS}:{IDMS}".encode())
+            self.verified = not self.wrong_code
+            return {"ec": 0 if self.verified else -21669}
+        if developer:
+            self._fresh(headers)
+            assert headers["X-Apple-GS-Token"] == TOKEN
+            assert headers["X-Apple-I-Identity-Id"] == ADS
+            body = plistlib.loads(data)
+            if "listTeams.action" in url:
+                assert set(body) == {"clientId","protocolVersion","requestId","userLocale"}
+                return {"resultCode": 0, "teams": [{"teamId": TEAM}]}
+            assert "ios/listAppIds.action" in url and body["teamId"] == TEAM
+            return {"resultCode": 0, "maxQuantity": self.quota, "availableQuantity": 5}
+        assert url == URLS["gsService"]
+        request = plistlib.loads(data)["Request"]
+        self._fresh(request["cpd"])
+        assert request["cpd"]["X-Apple-I-MD-RINFO"] == 12345
+        op = request["o"]
+        if op == "init":
+            self.Araw = request["A2k"]
+            self.A = int.from_bytes(self.Araw, "big")
+            pw_hash = hash_parts(PASSWORD.encode())
+            pw_material = pw_hash.hex().encode() if self.protocol == "s2k_fo" else pw_hash
+            derived = hashlib.pbkdf2_hmac("sha256", pw_material, SALT, 1000, dklen=32)
+            x = int.from_bytes(hash_parts(SALT, hash_parts(b":", derived)), "big")
+            verifier = pow(2, x, a.N)
+            b = 0x123abc456789abcdef
+            k = int.from_bytes(hash_parts(pb(a.N), pb(2)), "big")
+            self.B = (k*verifier + pow(2,b,a.N)) % a.N
+            self.Braw = unpadint(self.B)
+            u = int.from_bytes(hash_parts(pb(self.A), pb(self.B)), "big")
+            self.K = hash_parts(unpadint(pow(self.A*pow(verifier,u,a.N)%a.N,b,a.N)))
+            xor = bytes(x^y for x,y in zip(hash_parts(pb(a.N)), hash_parts(pb(2))))
+            self.M1 = hash_parts(xor, hash_parts(USER.encode()), SALT,
+                                 self.Araw, self.Braw, self.K)
+            return {"Response": {"Status": {"ec": 0}, "sp": self.protocol,
+                                  "s": SALT, "B": self.Braw, "i": 1000, "c": "fixture"}}
+        if op == "complete":
+            assert hmac.compare_digest(request["M1"], self.M1)
+            status = {"ec": 0, "hsc": 200}
+            if self.tfa and (not self.verified or self.repeated_tfa):
+                status["hsc"] = 409
+                if self.explicit: status["au"] = "trustedDeviceSecondaryAuth"
+            return {"Response": {"Status": status,
+                "M2": b"x"*32 if self.bad_proof else hash_parts(self.Araw,self.M1,self.K),
+                "spd": encrypt_spd(self.K, {"adsid": ADS, "GsIdmsToken": IDMS,
+                                            "sk": KEY, "c": CHALLENGE})}}
+        assert op == "apptokens"
+        assert request["checksum"] == hmac.digest(KEY, b"apptokens"+ADS.encode()+a.APP.encode(), "sha256")
+        assert request["t"] == IDMS and request["app"] == [a.APP]
+        if self.token_error:
+            return {"Response": {"Status": {"ec": self.token_error}}}
+        nonce = b"N"*16
+        enc = b"XYZ"+nonce+AESGCM(KEY).encrypt(nonce, plistlib.dumps(
+            {"t": {a.APP: {"token": TOKEN}}}), b"XYZ")
+        if self.tamper_token: enc = enc[:-1]+bytes([enc[-1]^1])
+        return {"Response": {"Status": {"ec": 0}, "et": enc}}
+
+
+def fixture(**kw):
+    t, w = FakeApple(**kw), FakeWorker()
+    m = a.Machine(t,w,"<PC> <Windows;10.0(0,0);TEST> <fixture>","fixture/1")
+    m.provision()
+    return t,w,m
+
+
+class ProtocolTests(unittest.TestCase):
+    def test_machine_and_full_srp_developer(self):
+        for mode in ("s2k","s2k_fo"):
+            with self.subTest(mode=mode):
+                t,w,m = fixture(protocol=mode)
+                self.assertEqual(w.ops[:3], ["start","finish","otp"])
+                s = a.GrandSlam(m).login(USER,PASSWORD,lambda: self.fail("unexpected code"))
+                self.assertEqual(s.check_teams(),(1,1))
+                self.assertEqual(t.paths[-2:],["DeveloperRead","DeveloperRead"])
+
+    def test_trusted_device_relogin_and_token(self):
+        for explicit in (True,False):
+            with self.subTest(explicit=explicit):
+                t,w,m = fixture(tfa=True,explicit=explicit)
+                s = a.GrandSlam(m).login(USER,PASSWORD,lambda: "123456")
+                self.assertTrue(t.verified)
+                self.assertEqual(t.paths.count("SignInInit"),2)
+                self.assertEqual(t.paths.count("TwoFactorRequest"),int(explicit))
+                self.assertEqual(s.check_teams(),(1,1))
+
+    def test_bad_server_proof_stops_before_token(self):
+        t,w,m = fixture(bad_proof=True)
+        with self.assertRaisesRegex(a.AuthError,"SrpServerProof"):
+            a.GrandSlam(m).login(USER,PASSWORD,lambda: self.fail("must not ask code"))
+        self.assertNotIn("DeveloperToken",t.paths)
+
+    def test_developer_rejection_not_retried(self):
+        t,w,m = fixture(token_error=-80046)
+        with self.assertRaisesRegex(a.AuthError,"DeveloperToken.ec=-80046"):
+            a.GrandSlam(m).login(USER,PASSWORD,lambda: "")
+        self.assertEqual(t.paths.count("DeveloperToken"),1)
+        self.assertNotIn("DeveloperRead",t.paths)
+
+    def test_wrong_code_stops(self):
+        t,w,m = fixture(tfa=True,wrong_code=True)
+        with self.assertRaisesRegex(a.AuthError,"TwoFactorVerify.ec=-21669"):
+            a.GrandSlam(m).login(USER,PASSWORD,lambda: "123456")
+        self.assertEqual(t.paths.count("SignInInit"),1)
+
+    def test_repeated_code_request_stops(self):
+        t,w,m = fixture(tfa=True,repeated_tfa=True)
+        with self.assertRaisesRegex(a.AuthError,"RepeatedVerificationRequired"):
+            a.GrandSlam(m).login(USER,PASSWORD,lambda: "123456")
+        self.assertEqual(t.paths.count("TwoFactorVerify"),1)
+
+    def test_tampered_gcm_token_rejected(self):
+        t,w,m = fixture(tamper_token=True)
+        with self.assertRaisesRegex(a.AuthError,"DeveloperTokenAuthentication"):
+            a.GrandSlam(m).login(USER,PASSWORD,lambda: "")
+
+    def test_paid_or_unknown_quota_not_accepted(self):
+        t,w,m = fixture(quota=100)
+        self.assertEqual(a.GrandSlam(m).login(USER,PASSWORD,lambda: "").check_teams(),(1,0))
+
+    def test_no_account_mutation_methods(self):
+        t,w,m = fixture()
+        s = a.GrandSlam(m).login(USER,PASSWORD,lambda: "")
+        for op in ("ios/addDevice","ios/submitDevelopmentCSR","ios/addAppId","ios/downloadTeamProvisioningProfile"):
+            with self.assertRaisesRegex(a.AuthError,"DeveloperReadOnly"): s.developer(op)
+        with self.assertRaises(a.AuthError): s.developer("listTeams",clientId="wrong")
+
+    def test_untrusted_url_bag_never_contacted(self):
+        t,w = FakeApple(invalid_bag=True), FakeWorker()
+        m = a.Machine(t,w,"test","test")
+        with self.assertRaisesRegex(a.AuthError,"UnexpectedAppleEndpoint"): m.provision()
+        self.assertEqual(t.paths,["Lookup"])
+        self.assertEqual(w.ops,[])
+
+    def test_unsafe_endpoint_and_fields(self):
+        for u in ("http://gsa.apple.com/a","https://gsa.apple.com.evil.invalid/a",
+                  "https://gsa.apple.com:999/a","https://someone@gsa.apple.com/a",
+                  "https://gsd.apple.com//evil.invalid/a","https://gsa.apple.com/a#x"):
+            with self.subTest(u=u), self.assertRaises(a.AuthError): a.endpoint(u,a.GSA_HOSTS)
+        with self.assertRaises(a.AuthError): a.decode("!")
+        with self.assertRaises(a.AuthError): a.decode("")
+        with self.assertRaises(a.AuthError): a.decode("A"*a.MAX_FRAME)
+        raw = b"<plist><dict><key>ec</key><integer>0</integer><key>ec</key><integer>1</integer></dict></plist>"
+        with self.assertRaises(a.AuthError): a.parse(raw)
+        srp = a.Srp(exponent=19)
+        with self.assertRaises(a.AuthError): srp.proof(USER,PASSWORD,"s2k",SALT,b"\0",1000)
+        with self.assertRaises(a.AuthError): srp.proof(USER,PASSWORD,"s2k",SALT,b"\x01",2_000_001)
+
+    def test_pin_rejected_before_worker(self):
+        with tempfile.TemporaryDirectory() as td:
+            p=Path(td)/"CoreADI.dll"
+            p.write_bytes(b"wrong")
+            with self.assertRaisesRegex(a.AuthError,"CoreADIPinMismatch"): a.verify_binary(p)
+
+    def test_tls_context_accepts_only_verified_root_file(self):
+        root = Path(__file__).resolve().parents[1]/"engine/sideloader/resources/AppleIncRootCertificate.cer"
+        transport = a.DirectApple(root)
+        self.assertTrue(transport.gsa_tls.check_hostname)
+        self.assertEqual(transport.gsa_tls.verify_mode,a.ssl.CERT_REQUIRED)
+        self.assertTrue(transport.dev_tls.check_hostname)
+        with tempfile.TemporaryDirectory() as td:
+            p=Path(td)/"untrusted.cer"; p.write_bytes(b"wrong")
+            with self.assertRaisesRegex(a.AuthError,"AppleRootPinMismatch"): a.DirectApple(p)
+
+    def test_http_redirect_is_not_followed_and_secrets_not_reported(self):
+        class Response:
+            status=302
+        class Connection:
+            instances=[]
+            def __init__(self,*args,**kw): self.instances.append(self)
+            def request(self,*args,**kw): pass
+            def getresponse(self): return Response()
+            def close(self): pass
+        root = Path(__file__).resolve().parents[1]/"engine/sideloader/resources/AppleIncRootCertificate.cer"
+        t=a.DirectApple(root)
+        with patch.object(a.http.client,"HTTPSConnection",Connection):
+            with self.assertRaisesRegex(a.AuthError,"Apple.HTTP302"):
+                t.call(a.LOOKUP,{"X-Apple-GS-Token":"not-printed"})
+        self.assertEqual(len(Connection.instances),1)
+
+    @unittest.skipIf(os.name=="nt","Synthetic shebang helper for offline Linux; Windows worker not compiled")
+    def test_private_child_pipes(self):
+        script = """#!/usr/bin/env python3
+import json,sys
+print(json.dumps({'ok':True,'stage':'fresh'}),flush=True)
+for line in sys.stdin:
+    val=json.loads(line)
+    print(json.dumps({'ok':True,'op':val['op']}),flush=True)
+"""
+        with tempfile.TemporaryDirectory() as td:
+            p=Path(td)/"localsideload-adi-worker";p.write_text(script);p.chmod(0o700)
+            with patch.object(a,"verify_binary"):
+                with a.PipeWorker(p,Path(td)/"CoreADI.dll",hashlib.sha256(p.read_bytes()).hexdigest()) as w:
+                    self.assertEqual(w.call("otp"),{"ok":True,"op":"otp"})
+            self.assertIsNotNone(w.child.poll())
+
+    @unittest.skipIf(os.name=="nt","Synthetic Linux helper")
+    def test_wrong_worker_pin_and_bad_response_stop(self):
+        with tempfile.TemporaryDirectory() as td:
+            p=Path(td)/"localsideload-adi-worker"
+            p.write_text("#!/usr/bin/env python3\nprint('not-json',flush=True)\n")
+            p.chmod(0o700)
+            with patch.object(a,"verify_binary"):
+                with self.assertRaisesRegex(a.AuthError,"WorkerHashMismatch"):
+                    a.PipeWorker(p,Path(td)/"CoreADI.dll","0"*64)
+                with self.assertRaises(a.AuthError):
+                    a.PipeWorker(p,Path(td)/"CoreADI.dll",hashlib.sha256(p.read_bytes()).hexdigest())
+
+    def test_otp_and_routing_change_rejected(self):
+        _,w,m=fixture()
+        with patch.object(w,"call",return_value={"ok":True,"routing":999,"mid":a.b64(b"fixture-mid"),"otp":"AQI="}):
+            with self.assertRaisesRegex(a.AuthError,"MachineRoutingChanged"): m.headers()
+        with patch.object(w,"call",return_value={"ok":True,"routing":12345,"mid":a.b64(b"other"),"otp":"AQI="}):
+            with self.assertRaisesRegex(a.AuthError,"MachineIdChanged"): m.headers()
+
+    def test_offline_mode_does_not_start_any_network(self):
+        import io
+        from contextlib import redirect_stdout
+        class Worker:
+            def __init__(self,*args): pass
+            def __enter__(self): return self
+            def __exit__(self,*args): pass
+        with patch.object(a,"PipeWorker",Worker), patch.object(a,"is_windows_x64",return_value=True), \
+             patch.object(a,"DirectApple",side_effect=AssertionError("network")), \
+             patch.object(a.sys,"argv",["auth","--worker","worker","--worker-sha256","0"*64,
+                                     "--coreadi","dll","--root","root","--offline"]), redirect_stdout(io.StringIO()):
+            self.assertEqual(a.main(),0)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -1,0 +1,630 @@
+# SPDX-License-Identifier: GPL-3.0-only
+"""Experimental direct Apple authorization. Independent of signing/installation.
+
+No HTTP listener, proxies, redirects, credentials on command lines, persisted
+ADI state, saved password/token, or non-Apple network destination.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import getpass
+import hashlib
+import hmac
+import http.client
+import json
+import os
+from pathlib import Path
+import platform
+import plistlib
+import queue
+import re
+import secrets
+import ssl
+import subprocess
+import sys
+import threading
+from datetime import datetime, timezone
+from urllib.parse import urlsplit
+import uuid
+import warnings
+
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.padding import PKCS7
+
+PIN = "1a75abd4891fab507a6fae3ab112f42a43da0c45b9e0fec7cbef45b946c7dcae"
+ROOT_PIN = "b0b1730ecbc7ff4505142c49f1295e6eda6bcaed7e2c68c5be91b5a11001f024"
+LOOKUP = "https://gsa.apple.com/grandslam/GsService2/lookup"
+DEV = "https://developerservices2.apple.com/services/QH65B2/"
+CLIENT_ID = "XABBG36SBA"
+APP = "com.apple.gs.xcode.auth"
+GSA_HOSTS = frozenset(("gsa.apple.com", "gsd.apple.com"))
+DEV_HOSTS = frozenset(("developerservices2.apple.com",))
+MAX_REPLY = 1024 * 1024
+MAX_FRAME = 256 * 1024
+MAX_FIELD = 64 * 1024
+# RFC 5054 Appendix A, 2048-bit group.
+N = int("""
+AC6BDB41 324A9A9B F166DE5E 1389582F AF72B665 1987EE07 FC319294
+3DB56050 A37329CB B4A099ED 8193E075 7767A13D D52312AB 4B03310D
+CD7F48A9 DA04FD50 E8083969 EDB767B0 CF609517 9A163AB3 661A05FB
+D5FAAAE8 2918A996 2F0B93B8 55F97993 EC975EEA A80D740A DBF4FF74
+7359D041 D5C33EA7 1D281E44 6B14773B CA97B43A 23FB8016 76BD207A
+436C6481 F1D2B907 8717461A 5B9D32E6 88F87748 544523B5 24B0D57D
+5EA77A27 75D2ECFA 032CFBDB F52FB378 61602790 04E57AE6 AF874E73
+03CE5329 9CCC041C 7BC308D8 2A5698F3 A8D0C382 71AE35F8 E9DBFBB6
+94B5C803 D89F7AE4 35DE236D 525F5475 9B65E372 FCD68EF2 0FA7111F
+9E4AFF73
+""".replace(" ", "").replace("\n", ""), 16)
+G = 2
+
+
+class AuthError(Exception):
+    """Only fixed stage identifiers and safe numeric status codes go to UI."""
+
+
+def require(condition, stage):
+    if not condition:
+        raise AuthError(stage)
+
+
+def b64(data):
+    return base64.b64encode(data).decode("ascii")
+
+
+def decode(text):
+    require(isinstance(text, str) and 0 < len(text) <= ((MAX_FIELD+2)//3)*4,
+            "InvalidBinaryField")
+    try:
+        data = base64.b64decode(text, validate=True)
+    except (ValueError, TypeError):
+        raise AuthError("InvalidBinaryField") from None
+    require(0 < len(data) <= MAX_FIELD, "InvalidBinaryField")
+    return data
+
+
+def opaque(value, maxlen=4096):
+    require(isinstance(value, str) and 0 < len(value) <= maxlen and
+            all(32 <= ord(c) < 127 for c in value), "InvalidAppleField")
+    return value
+
+
+def blob(value, maximum=MAX_FIELD):
+    require(type(value) is bytes and 0 < len(value) <= maximum, "InvalidAppleField")
+    return value
+
+
+def dictionary(value):
+    require(isinstance(value, dict), "InvalidAppleDictionary")
+    return value
+
+
+def integer(value, low, high):
+    require(type(value) is int and low <= value <= high, "InvalidAppleInteger")
+    return value
+
+
+class UniqueDict(dict):
+    def __setitem__(self, key, value):
+        require(key not in self, "DuplicateResponseField")
+        super().__setitem__(key, value)
+
+
+def parse(data):
+    require(type(data) is bytes and 0 < len(data) <= MAX_REPLY, "InvalidPlistSize")
+    try:
+        return dictionary(plistlib.loads(data, dict_type=UniqueDict))
+    except AuthError:
+        raise
+    except Exception:
+        raise AuthError("InvalidApplePlist") from None
+
+
+def plist(fields):
+    return plistlib.dumps(fields, fmt=plistlib.FMT_XML, sort_keys=False)
+
+
+def utc():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def endpoint(raw, allowed):
+    require(isinstance(raw, str) and 0 < len(raw) <= 2048 and
+            not any(ord(c) <= 32 or ord(c) >= 127 for c in raw), "UnexpectedAppleEndpoint")
+    try:
+        u = urlsplit(raw)
+        valid = (u.scheme == "https" and u.hostname in allowed and
+                 u.port in (None, 443) and u.username is None and
+                 u.password is None and not u.fragment and u.path.startswith("/") and
+                 not u.path.startswith("//") and "\\" not in raw)
+    except ValueError:
+        valid = False
+    require(valid, "UnexpectedAppleEndpoint")
+    return u
+
+
+def read_root(path):
+    with path.open("rb") as file:
+        der = file.read(4097)
+    require(0 < len(der) <= 4096 and hashlib.sha256(der).hexdigest() == ROOT_PIN,
+            "AppleRootPinMismatch")
+    return der
+
+
+class DirectApple:
+    """Only the two explicit HTTPS service groups. http.client ignores proxy env."""
+    def __init__(self, root):
+        self.gsa_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        self.gsa_tls.load_verify_locations(cadata=ssl.DER_cert_to_PEM_cert(read_root(root)))
+        self.dev_tls = ssl.create_default_context()
+
+    def call(self, url, headers, data=None, *, developer=False, stage="Apple", expect_plist=True):
+        u = endpoint(url, DEV_HOSTS if developer else GSA_HOSTS)
+        tls = self.dev_tls if developer else self.gsa_tls
+        conn = http.client.HTTPSConnection(u.hostname, 443, timeout=25, context=tls)
+        target = u.path + (("?" + u.query) if u.query else "")
+        try:
+            conn.request("GET" if data is None else "POST", target, body=data,
+                         headers={**headers, "Connection": "close"})
+            result = conn.getresponse()
+            require(result.status == 200, f"{stage}.HTTP{result.status}")
+            content = result.read(MAX_REPLY+1)
+            require(len(content) <= MAX_REPLY, f"{stage}.ResponseSize")
+            return parse(content) if expect_plist else None
+        except AuthError:
+            raise
+        except (OSError, http.client.HTTPException, ValueError):
+            raise AuthError(f"{stage}.Transport") from None
+        finally:
+            conn.close()
+
+
+def verify_binary(path):
+    require(path.name.casefold() == "coreadi.dll" and path.is_file(), "CoreADIFile")
+    with path.open("rb") as file:
+        data = file.read(1720673)
+    require(len(data) == 1720672 and hashlib.sha256(data).hexdigest() == PIN,
+            "CoreADIPinMismatch")
+
+
+class PipeWorker:
+    """Private child stdio, one request at a time; timeout kills the child."""
+    def __init__(self, exe, dll, worker_pin):
+        verify_binary(dll)
+        require(exe.is_file() and exe.name.lower() in (
+            "localsideload-adi-worker.exe", "localsideload-adi-worker"), "WorkerMissing")
+        require(isinstance(worker_pin, str) and re.fullmatch(r"[a-fA-F0-9]{64}", worker_pin),
+                "WorkerHashMissing")
+        require(0 < exe.stat().st_size <= 256*1024*1024, "WorkerSize")
+        with exe.open("rb") as f:
+            actual = hashlib.file_digest(f, "sha256").hexdigest()
+        require(hmac.compare_digest(actual, worker_pin.lower()), "WorkerHashMismatch")
+        self.child = subprocess.Popen([str(exe.resolve()), str(dll.resolve())],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            cwd=str(exe.resolve().parent), shell=False)
+        self.responses = queue.Queue(maxsize=1)
+        self.stopped = threading.Event()
+        self.reader = threading.Thread(target=self._read, daemon=True)
+        self.reader.start()
+        try:
+            require(self._reply() == {"ok": True, "stage": "fresh"}, "WorkerNotFresh")
+        except BaseException:
+            self.close()
+            raise
+
+    def _enqueue(self, data):
+        while not self.stopped.is_set():
+            try:
+                self.responses.put(data, timeout=0.1)
+                return
+            except queue.Full:
+                pass
+
+    def _read(self):
+        try:
+            while True:
+                frame = self.child.stdout.readline(MAX_FRAME+1)
+                if not frame or len(frame) > MAX_FRAME or not frame.endswith(b"\n"):
+                    self._enqueue(None)
+                    return
+                self._enqueue(frame)
+        except (OSError, ValueError):
+            # Closing a pipe while reading is expected on cancellation.
+            try:
+                self.responses.put_nowait(None)
+            except queue.Full:
+                pass
+
+    def _reply(self):
+        try:
+            data = self.responses.get(timeout=30)
+        except queue.Empty:
+            self.close()
+            raise AuthError("WorkerTimeout") from None
+        require(data is not None, "WorkerStopped")
+        try:
+            r = json.loads(data, object_pairs_hook=_unique_pairs)
+        except Exception:
+            raise AuthError("WorkerFrame") from None
+        require(isinstance(r, dict) and r.get("ok") is True, "WorkerRejected")
+        return r
+
+    def call(self, op, **fields):
+        try:
+            line = json.dumps({"op": op, **fields}, separators=(",", ":")).encode()+b"\n"
+            require(len(line) <= MAX_FRAME, "WorkerFrameSize")
+            # The worker is actively reading. A bounded write is supervised by
+            # the same 30s deadline as its reply, even if the child stops reading.
+            error = []
+            def write():
+                try:
+                    self.child.stdin.write(line)
+                    self.child.stdin.flush()
+                except (OSError, ValueError):
+                    error.append(True)
+            thread = threading.Thread(target=write, daemon=True)
+            thread.start()
+            thread.join(timeout=30)
+            if thread.is_alive() or error:
+                self.close()
+                raise AuthError("WorkerWriteFailed")
+            return self._reply()
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        self.stopped.set()
+        if self.child.poll() is None:
+            self.child.kill()
+            self.child.wait(timeout=5)
+        for stream in (self.child.stdin, self.child.stdout):
+            try:
+                stream.close()
+            except (OSError, ValueError):
+                pass
+        if threading.current_thread() is not self.reader:
+            self.reader.join(timeout=1)
+
+    def __enter__(self): return self
+    def __exit__(self, *_): self.close()
+
+
+def _unique_pairs(pairs):
+    out = UniqueDict()
+    for k, v in pairs:
+        out[k] = v
+    return out
+
+
+def apple_status(response, stage, *, developer=False):
+    status = response if developer else dictionary(response.get("Status"))
+    code = integer(status.get("resultCode" if developer else "ec"), -(2**31), 2**31-1)
+    require(code == 0, f"{stage}.ec={code}")
+    return status
+
+
+class Machine:
+    """New LocalSideload-owned identity in RAM only; no imported iTunes state."""
+    def __init__(self, transport, worker, client_info, user_agent):
+        self.transport, self.worker = transport, worker
+        self.device = uuid.uuid4()
+        self.local_user = hashlib.sha256(self.device.bytes).hexdigest().upper()
+        self.client_info = opaque(client_info, 512)
+        self.user_agent = opaque(user_agent, 512)
+        self.routing = None
+        self.mid = None
+        self.urls = None
+
+    def static(self):
+        return {
+            "X-Mme-Device-Id": str(self.device).upper(),
+            "X-Apple-I-MD-LU": self.local_user,
+            "X-Apple-I-SRL-NO": "0",
+            "X-Mme-Client-Info": self.client_info,
+            "User-Agent": self.user_agent,
+            "X-Apple-Client-App-Name": "Setup",
+            "X-Apple-I-Client-Time": utc(),
+            "X-Apple-I-TimeZone": "UTC",
+            "X-Apple-Locale": "en_US",
+        }
+
+    def get_url(self, name):
+        url = self.urls.get(name)
+        endpoint(url, GSA_HOSTS)
+        return url
+
+    def provision(self):
+        require(self.urls is None, "MachineAlreadyAttempted")
+        h = {**self.static(), "Content-Type": "application/x-www-form-urlencoded"}
+        self.urls = dictionary(self.transport.call(LOOKUP, h, stage="Lookup").get("urls"))
+        # Validate every URL we actually use; never follow a third-party URL bag entry.
+        start, finish = self.get_url("midStartProvisioning"), self.get_url("midFinishProvisioning")
+        response = dictionary(self.transport.call(start, h,
+            plist({"Header": {}, "Request": {}}), stage="MachineStart").get("Response"))
+        apple_status(response, "MachineStart")
+        cpim = self.worker.call("start", spim=b64(decode(response.get("spim"))))
+        cpim_value = b64(decode(cpim.get("cpim")))
+        response = dictionary(self.transport.call(finish, self.static() | {
+            "Content-Type": "application/x-www-form-urlencoded"},
+            plist({"Header": {}, "Request": {"cpim": cpim_value}}),
+            stage="MachineFinish").get("Response"))
+        apple_status(response, "MachineFinish")
+        routing = response.get("X-Apple-I-MD-RINFO")
+        if type(routing) is str:
+            require(re.fullmatch(r"[0-9]{1,20}", routing), "MachineRouting")
+            routing = int(routing)
+        routing = integer(routing, 1, 2**64-1)
+        result = self.worker.call("finish", ptm=b64(decode(response.get("ptm"))),
+            tk=b64(decode(response.get("tk"))), routing=routing)
+        require(result == {"ok": True, "stage": "ready"}, "MachineFinishWorker")
+        self.routing = routing
+        self.headers()  # A fresh OTP is required to validate the completed exchange.
+
+    def headers(self):
+        require(self.routing is not None, "MachineNotProvisioned")
+        r = self.worker.call("otp")
+        require(integer(r.get("routing"), 1, 2**64-1) == self.routing, "MachineRoutingChanged")
+        mid = b64(decode(r.get("mid")))
+        if self.mid is None:
+            self.mid = mid
+        require(hmac.compare_digest(mid, self.mid), "MachineIdChanged")
+        return {**self.static(), "X-Apple-I-MD": b64(decode(r.get("otp"))),
+                "X-Apple-I-MD-M": mid, "X-Apple-I-MD-RINFO": str(self.routing)}
+
+    def cpd(self):
+        h = self.headers()
+        for k in ("User-Agent", "X-Mme-Client-Info", "X-Apple-Client-App-Name"):
+            h.pop(k)
+        h["X-Apple-I-MD-RINFO"] = self.routing
+        return h | {"bootstrap": True, "icscrec": True, "loc": "en_US",
+                    "pbe": False, "prkgen": True, "svct": "iCloud"}
+
+
+def H(*parts):
+    return hashlib.sha256(b"".join(parts)).digest()
+
+
+def num(data): return int.from_bytes(data, "big")
+def minimal(n): return n.to_bytes(max(1, (n.bit_length()+7)//8), "big")
+def pad(n): return n.to_bytes(256, "big")
+
+
+class Srp:
+    """Apple's historical SHA-256 SRP variant (s2k/s2k_fo).
+
+    Python big-integer arithmetic is not a constant-time crypto implementation.
+    Isolated, experimental use only; no password persistence.
+    """
+    def __init__(self, exponent=None):
+        self.a = exponent if exponent is not None else secrets.randbelow(2**256-1)+1
+        require(0 < self.a < 2**256, "SrpExponent")
+        self.A = pow(G, self.a, N)
+        self.A_bytes = minimal(self.A)
+        self.key = None
+        self.m1 = None
+        self.expected = None
+
+    def proof(self, user, password, protocol, salt, server_b, iterations):
+        require(self.key is None and protocol in ("s2k", "s2k_fo"), "SrpProtocol")
+        salt = blob(salt, 128)
+        server_b = blob(server_b, 256)
+        B = num(server_b)
+        require(0 < B < N, "SrpServerPublicKey")
+        integer(iterations, 1, 2_000_000)
+        password_hash = H(password.encode("utf-8"))
+        material = password_hash.hex().encode("ascii") if protocol == "s2k_fo" else password_hash
+        derived = hashlib.pbkdf2_hmac("sha256", material, salt, iterations, dklen=32)
+        x = num(H(salt, H(b":", derived)))
+        k = num(H(pad(N), pad(G)))
+        u = num(H(pad(self.A), pad(B)))
+        require(u != 0, "SrpScrambling")
+        base = (B - k*pow(G, x, N)) % N
+        require(base != 0, "SrpSharedSecret")
+        self.key = H(minimal(pow(base, self.a+u*x, N)))
+        xor = bytes(a^b for a,b in zip(H(minimal(N)), H(pad(G))))
+        self.m1 = H(xor, H(user.encode("utf-8")), salt, self.A_bytes, server_b, self.key)
+        self.expected = H(self.A_bytes, self.m1, self.key)
+        return self.m1
+
+    def decrypt(self, m2, ciphertext):
+        require(self.expected is not None and type(m2) is bytes and
+                hmac.compare_digest(self.expected, m2), "SrpServerProof")
+        require(type(ciphertext) is bytes and 0 < len(ciphertext) <= MAX_REPLY and
+                len(ciphertext)%16 == 0, "EncryptedSessionSize")
+        k = hmac.digest(self.key, b"extra data key:", "sha256")
+        iv = hmac.digest(self.key, b"extra data iv:", "sha256")[:16]
+        try:
+            cipher = Cipher(algorithms.AES(k), modes.CBC(iv)).decryptor()
+            data = cipher.update(ciphertext) + cipher.finalize()
+            unpad = PKCS7(128).unpadder()
+            clear = unpad.update(data)+unpad.finalize()
+        except ValueError:
+            raise AuthError("EncryptedSession") from None
+        return parse(clear)
+
+
+class Session:
+    """Short-lived developer session, never serialized or displayed."""
+    def __init__(self, machine, adsid, token):
+        self.machine = machine
+        self.adsid, self.token = opaque(adsid), opaque(token)
+
+    def developer(self, op, **fields):
+        # Deliberately no registration/profile/certificate mutation methods.
+        require((op == "listTeams" and not fields) or
+                (op == "ios/listAppIds" and set(fields) == {"teamId"} and
+                 isinstance(fields["teamId"], str) and re.fullmatch(r"[A-Z0-9]{10}", fields["teamId"])),
+                "DeveloperReadOnly")
+        headers = self.machine.headers() | {
+            "X-Apple-I-Identity-Id": self.adsid, "X-Apple-GS-Token": self.token,
+            "X-Apple-App-Info": APP, "Content-Type": "text/x-xml-plist",
+            "Accept": "text/x-xml-plist",
+        }
+        body = {"clientId": CLIENT_ID, "protocolVersion": "QH65B2",
+                "requestId": str(uuid.uuid4()).upper(), "userLocale": ["en_US"], **fields}
+        r = self.machine.transport.call(DEV+op+".action?clientId="+CLIENT_ID,
+             headers, plist(body), developer=True, stage="DeveloperRead")
+        apple_status(r, "DeveloperRead", developer=True)
+        return r
+
+    def check_teams(self):
+        teams = self.developer("listTeams").get("teams")
+        require(type(teams) is list and 0 < len(teams) <= 64, "DeveloperTeams")
+        # IDs are not returned to the console. Quota consistent with Personal
+        # Team is not sufficient on its own to assert membership or issue certs.
+        team_ids = []
+        for team in teams:
+            team_id = dictionary(team).get("teamId")
+            require(type(team_id) is str and re.fullmatch(r"[A-Z0-9]{10}", team_id),
+                    "DeveloperTeamId")
+            require(team_id not in team_ids, "DuplicateTeam")
+            team_ids.append(team_id)
+        compatible = 0
+        for team_id in team_ids[:1]:  # first team only; no broad account enumeration
+            q = self.developer("ios/listAppIds", teamId=team_id)
+            if type(q.get("maxQuantity")) is int and q["maxQuantity"] == 10 and \
+               type(q.get("availableQuantity")) is int and 0 <= q["availableQuantity"] <= 10:
+                compatible += 1
+        return len(team_ids), compatible
+
+
+class GrandSlam:
+    def __init__(self, machine):
+        self.machine = machine
+
+    def _post(self, fields, stage):
+        headers = self.machine.static() | {"Content-Type": "text/x-xml-plist",
+                                         "Accept": "text/x-xml-plist"}
+        result = self.machine.transport.call(self.machine.get_url("gsService"), headers,
+            plist({"Header": {"Version": "1.0.1"},
+                   "Request": fields | {"cpd": self.machine.cpd()}}), stage=stage)
+        response = dictionary(result.get("Response"))
+        status = apple_status(response, stage)
+        return response, status
+
+    def login(self, user, password, code, progress=lambda _: None):
+        user = user.strip().lower()
+        require(isinstance(user, str) and 0 < len(user) <= 254 and
+                "\n" not in user and "\r" not in user, "AppleAccount")
+        require(isinstance(password, str) and 0 < len(password) <= 1024, "ApplePassword")
+        for attempt in range(2):
+            srp = Srp()
+            r, _ = self._post({"A2k": srp.A_bytes, "o": "init",
+                              "ps": ["s2k", "s2k_fo"], "u": user}, "SignInInit")
+            m1 = srp.proof(user, password, r.get("sp"), r.get("s"), r.get("B"), r.get("i"))
+            r, status = self._post({"M1": m1, "c": opaque(r.get("c")),
+                                    "o": "complete", "u": user}, "SignInProof")
+            spd = srp.decrypt(r.get("M2"), r.get("spd"))
+            adsid = opaque(spd.get("adsid"))
+            idms = opaque(spd.get("GsIdmsToken"))
+            hsc = integer(status.get("hsc", 0), 0, 999)
+            progress("Apple password proof verified.")
+            if hsc == 409:
+                require(attempt == 0, "RepeatedVerificationRequired")
+                action = status.get("au", "trustedDeviceSecondaryAuth")
+                require(action == "trustedDeviceSecondaryAuth", "UnsupportedVerification")
+                identity = b64(f"{adsid}:{idms}".encode("utf-8"))
+                # Newer servers sometimes send the code automatically. Never
+                # resend if the server omitted the explicit action field.
+                if "au" in status:
+                    self.machine.transport.call(self.machine.get_url("trustedDeviceSecondaryAuth"),
+                        self.machine.headers() | {"X-Apple-Identity-Token": identity,
+                                                   "X-Apple-App-Info": APP},
+                        stage="TwoFactorRequest", expect_plist=False)
+                value = code()
+                require(type(value) is str and re.fullmatch(r"[0-9]{6}", value), "VerificationCodeFormat")
+                verified = self.machine.transport.call(self.machine.get_url("validateCode"),
+                    self.machine.headers() | {"X-Apple-Identity-Token": identity,
+                        "X-Apple-App-Info": APP, "security-code": value}, stage="TwoFactorVerify")
+                ec = integer(verified.get("ec"), -(2**31), 2**31-1)
+                require(ec == 0, f"TwoFactorVerify.ec={ec}")
+                progress("Trusted-device verification accepted.")
+                continue
+            require(hsc in (0, 200), "UnsupportedAppleNextStep")
+            key = blob(spd.get("sk"), 32)
+            require(len(key) == 32, "DeveloperSessionKey")
+            challenge = blob(spd.get("c"))
+            checksum = hmac.digest(key, b"apptokens"+adsid.encode()+APP.encode(), "sha256")
+            r, _ = self._post({"u": adsid, "app": [APP], "c": challenge,
+                               "t": idms, "checksum": checksum, "o": "apptokens"}, "DeveloperToken")
+            encrypted = blob(r.get("et"), MAX_REPLY)
+            require(len(encrypted) > 35 and encrypted[:3] == b"XYZ", "DeveloperTokenFormat")
+            try:
+                clear = AESGCM(key).decrypt(encrypted[3:19], encrypted[19:], b"XYZ")
+            except Exception:
+                raise AuthError("DeveloperTokenAuthentication") from None
+            t = dictionary(dictionary(parse(clear).get("t")).get(APP))
+            progress("Apple developer-service token decrypted and authenticated.")
+            return Session(self.machine, adsid, opaque(t.get("token")))
+        raise AuthError("AccountAuthorizationIncomplete")
+
+
+def secret(prompt):
+    # getpass can fall back to visible input with a warning; make that fatal.
+    require(sys.stdin.isatty() and sys.stderr.isatty(), "InteractiveConsoleRequired")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        return getpass.getpass(prompt)
+
+
+def is_windows_x64():
+    return os.name == "nt" and platform.machine().lower() in ("amd64", "x86_64")
+
+def main():
+    ap = argparse.ArgumentParser(description="Experimental local Apple authentication; no installation.")
+    ap.add_argument("--worker", required=True, type=Path)
+    ap.add_argument("--worker-sha256", required=True, help="Expected digest of your reviewed local build")
+    ap.add_argument("--coreadi", required=True, type=Path)
+    ap.add_argument("--root", required=True, type=Path)
+    mode = ap.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--offline", action="store_true", help="VM initialization only; no network")
+    mode.add_argument("--live-machine", action="store_true", help="Apple machine provisioning; no account")
+    mode.add_argument("--live-signin", action="store_true", help="Apple sign-in and read-only developer check")
+    args = ap.parse_args()
+    try:
+        require(is_windows_x64(), "WindowsX64Required")
+        if not args.offline:
+            require(sys.stdin.isatty() and input(
+                "Contact Apple directly for experimental authentication? Type YES: ") == "YES",
+                "Canceled")
+        with PipeWorker(args.worker, args.coreadi, args.worker_sha256) as worker:
+            print("Verified Apple DLL initialized in an isolated local VM.")
+            if args.offline:
+                return 0
+            # Use the installed iTunes version and real Windows version, no
+            # macOS identity or alternate client-profile retry. Live acceptance
+            # of these headers is currently unverified.
+            v = platform.version().split(".")
+            require(len(v) >= 3 and all(p.isdigit() for p in v[:3]), "WindowsVersion")
+            info = f"<PC> <Windows;{v[0]}.{v[1]}(0,0);{v[2]}> <com.apple.AuthKit/1 (com.apple.iTunes/12.13.12.3)>"
+            machine = Machine(DirectApple(args.root), worker, info,
+                              "akd/1.0 CFNetwork/808.1.4")
+            machine.provision()
+            print("Apple machine provisioning and local OTP generation completed.")
+            if args.live_machine:
+                return 0
+            user = input("Apple Account: ")
+            password = secret("Apple password (hidden): ")
+            try:
+                session = GrandSlam(machine).login(user, password,
+                    lambda: secret("Trusted-device verification code (hidden): "), print)
+            finally:
+                password = None
+            teams, quota = session.check_teams()
+            print(f"Apple developer service accepted the session. Teams: {teams}.")
+            print(f"First-team free-quota match: {'yes' if quota else 'not confirmed'}.")
+            print("No profiles, certificates, devices, app registrations or installations changed.")
+            return 0
+    except (AuthError, KeyboardInterrupt, EOFError) as exc:
+        # Only our fixed errors contain no raw Apple response, paths or credentials.
+        print(f"Stopped: {exc if isinstance(exc, AuthError) else 'Canceled'}.", file=sys.stderr)
+        return 1
+    except Exception:
+        print("Stopped: local runtime or response validation failed; no details logged.", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

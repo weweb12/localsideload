@@ -1,0 +1,127 @@
+# LocalSideload direct Apple authentication laboratory
+
+Status: **experimental source implementation; not a Windows-tested release or signing provider**.
+The normal LocalSideload UI and the existing `IPersonalSession` release gate are unchanged.
+
+This is executable authentication logic, not another library inventory. It is an independent
+developer test host for the user's verified Microsoft Store iTunes 12.13.12.3 x64
+`CoreADI.dll` (SHA-256 `1a75abd4891fab507a6fae3ab112f42a43da0c45b9e0fec7cbef45b946c7dcae`).
+No Apple binary is included, downloaded or installed by the laboratory.
+
+## Architecture and boundaries
+
+- `adi-worker` is a standalone GPL-2.0-only Rust executable, independently built,
+  using the `adi-windows` guest runtime at the exact
+  [upstream revision](https://github.com/fdkevin0/anisette-server-rs/tree/e0bbbd455b5b48528c7973e8beba0b6e35e9fb76).
+  Despite the upstream repository name, this executable imports **only** its Windows
+  ADI emulator library, not the HTTP server. It reads a pinned DLL as data, initializes
+  the isolated guest, performs native ADI start/finish/OTP commands and keeps
+  the virtual filesystem in memory. It uses a bounded JSON-lines protocol over
+  inherited private subprocess pipes. It never intentionally invokes host Apple
+  libraries, reads iTunes' ADI state, writes ADI files to the host, starts a server,
+  or receives Apple Account passwords or verification codes.
+- `auth_provider.py` (GPL-3.0-only) is a separate test program. The lab only
+  communicates with the independently executed worker via a small stdio protocol;
+  no GPL-2.0-only code is linked into LocalSideload. The worker's license and
+  upstream source reference are retained. Do not distribute a worker binary
+  without reviewing license notices and providing required corresponding source.
+- The host handles the Apple machine challenge, server reply and OTP generation.
+  It implements SHA-256 SRP (`s2k`, `s2k_fo`), server proof verification,
+  session decryption, trusted-device verification, one reauthentication after
+  successful 2FA, token request and AES-GCM token authentication, and read-only
+  developer team/quota queries. Based on the historical GPL-3.0 Sideloader
+  authentication flow (see [Dadoum/Sideloader](https://github.com/Dadoum/Sideloader)).
+  The SRP arithmetic is experimental Python big-integer code, not a constant-time
+  cryptographic library. AES and padding use the local `cryptography` package.
+  Independent review is required before production credential input.
+- The host constructs a profile from the real Windows version and verified
+  installed iTunes version, rather than representing the PC as a Mac. The
+  historical CFNetwork user-agent is not a verified modern iTunes client
+  implementation. The upstream emulator used a different older Windows client
+  profile; **this one has not been demonstrated to be accepted live**. There
+  is no automatic alternate-profile or Android fallback.
+- Only HTTPS to `gsa.apple.com`, `gsd.apple.com`, and
+  `developerservices2.apple.com` is allowed, separated by service type.
+  Direct `http.client` does not consult proxy environment variables; redirects
+  fail rather than being followed. GSA uses only the hash-verified Apple Root CA
+  in a dedicated TLS context with hostname verification. Developer services
+  use ordinary OS/Python TLS trust; no Windows root-store modification or TLS
+  verification bypass. TLS revocation policy has not been independently audited.
+- Each run has a fresh dedicated guest identity and does not persist credentials,
+  session tokens, or ADI state. This is intentional for the first experiment;
+  persistent identity, refresh, secure storage and recoverability remain future
+  integration tasks. Python immutable strings/bytes are not guaranteed to be
+  zeroized, and private process pipes are not a security boundary against
+  local administrators or hostile processes running as the same user.
+- A verified worker SHA-256 supplied by the developer is required to run the host.
+  This is a build-integrity check, not an independent code-signing trust system.
+  Review the build output and dependency sources before supplying the digest.
+- The lab does not create developer certificates or profiles, register devices,
+  add app IDs, revoke anything, enroll in Apple Developer Program, purchase
+  anything or install an IPA. A successful quota match is not definitive proof
+  of free team membership. Apple device provisioning itself may create a
+  server-side machine authentication record. Real sign-in can trigger Apple's
+  account security policies; use only a spare account you control, stop after
+  rejection, do not repeatedly try to sign in, and do not send secrets to chat.
+
+## Validation conducted in the development environment
+
+```
+cd auth-lab
+python -m unittest -v test_auth_provider
+```
+
+18 tests passed (Linux Python 3.12, cryptography 50.0.0). Tests do not contact Apple.
+An independent synthetic SRP **server** computes the verifier and shared secret,
+validates the host's proof and creates authenticated session/token fixtures.
+The suite exercises both password transforms, 2FA with and without explicit
+challenge, developer rejection (-80046), wrong code, repeated 2FA, bad proof,
+tampered GCM tag, duplicate plist keys, invalid public key and PBKDF iteration
+limits, developer read-only endpoint restriction, untrusted URL bags and HTTP
+redirect, root/binary/worker pin failures, pipe cleanup and offline-only mode.
+A synthetic subprocess exercises the actual inherited-pipe implementation.
+Neither the test ADI placeholder nor these fixtures proves genuine Apple
+machine provisioning or current Apple service compatibility.
+
+## Developer build (not ready for end users)
+
+No GitHub Actions run is required to review the source. The laboratory is not
+part of the existing Windows workflow or the portable LocalSideload app.
+This environment has no Rust or Windows SDK, so the worker is **uncompiled**
+and its Rust unit tests have not run. No reviewed Cargo.lock is present yet.
+A developer machine with Rust 1.100.1, MSVC/CMake/Ninja/Clang tooling needed
+by Unicorn and Python with the reviewed cryptography dependency is required
+to prepare a dependency lock/cache and compile. Dependency retrieval is a
+separate build-time operation, never performed by the runtime. Before building:
+
+1. Review the pinned Rust source, its transitive dependencies and licenses.
+   Generate and review a Cargo.lock and cache dependencies in a controlled
+   developer environment. Commit the reviewed lock before distributing a build.
+2. Run the offline unit tests and build in `Build-Worker.ps1`. This script
+   deliberately fails without a lock and a populated cache; it installs nothing.
+3. Review the worker and record its expected SHA-256. On the actual x64 Windows PC,
+   run the offline worker initialization using the exact installed DLL. The
+   development launcher checks package identity and worker hash, and changes no
+   permissions. The source test host requires a developer-provided Python
+   runtime; eventual distribution should bundle the reviewed runtime so the
+   user does not need to install Python or Rust.
+
+Developer example (only after the worker has been independently built and reviewed):
+```powershell
+.\auth-lab\Run-AuthLab.ps1 -Worker C:\path\to\localsideload-adi-worker.exe -WorkerSha256 VERIFIED_BUILD_HASH -Mode Offline
+```
+
+Use the same trusted worker/hash, change only `-Mode Machine` to opt into the
+real credential-free Apple machine exchange. If that succeeds, and only after
+reviewing the credential-handling implementation, `-Mode SignIn` performs a
+real account login and read-only developer lookup. Each live mode requires
+explicit interactive confirmation. If any stage fails, stop and report only
+the sanitized stage code. Do not share credentials, tokens or raw response
+data. Do not use these development commands until a worker build is available.
+
+The remaining end-to-end validation gate is:
+Windows compilation + offline real DLL execution -> Apple machine provisioning
+-> actual Apple sign-in + trusted-device 2FA -> accepted read-only developer
+service -> confirm free Personal Team -> integrate the session with the existing
+profile issuance/signing path -> actual signed profile/IPA install and refresh.
+No step has been represented as live-tested merely because a fixture passed.
