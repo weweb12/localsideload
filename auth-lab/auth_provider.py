@@ -39,6 +39,13 @@ LOOKUP = "https://gsa.apple.com/grandslam/GsService2/lookup"
 DEV = "https://developerservices2.apple.com/services/QH65B2/"
 CLIENT_ID = "XABBG36SBA"
 APP = "com.apple.gs.xcode.auth"
+# The requested developer token is scoped to the Xcode authentication service.
+# Name that client context only on account-authentication requests; keep the
+# real Windows/iTunes machine description and provisioning request unchanged.
+def account_app_headers():
+    return {"X-Apple-Client-App-Name": "Xcode",
+            "X-Apple-I-Client-Bundle-Id": "com.apple.dt.Xcode"}
+
 GSA_HOSTS = frozenset(("gsa.apple.com", "gsd.apple.com"))
 DEV_HOSTS = frozenset(("developerservices2.apple.com",))
 MAX_REPLY = 1024 * 1024
@@ -157,7 +164,10 @@ class DirectApple:
     def __init__(self, root):
         self.gsa_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         self.gsa_tls.load_verify_locations(cadata=ssl.DER_cert_to_PEM_cert(read_root(root)))
-        self.dev_tls = ssl.create_default_context()
+        # Construct explicitly rather than inheriting SSLKEYLOGFILE through
+        # create_default_context. Retain normal system trust and hostname checks.
+        self.dev_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        self.dev_tls.load_default_certs(ssl.Purpose.SERVER_AUTH)
 
     def call(self, url, headers, data=None, *, developer=False, stage="Apple", expect_plist=True):
         u = endpoint(url, DEV_HOSTS if developer else GSA_HOSTS)
@@ -378,8 +388,9 @@ class Machine:
         for k in ("User-Agent", "X-Mme-Client-Info", "X-Apple-Client-App-Name"):
             h.pop(k)
         h["X-Apple-I-MD-RINFO"] = self.routing
-        return h | {"bootstrap": True, "icscrec": True, "loc": "en_US",
-                    "pbe": False, "prkgen": True, "svct": "iCloud"}
+        return h | account_app_headers() | {
+            "capp": "Xcode", "bootstrap": True, "icscrec": True, "loc": "en_US",
+            "pbe": False, "prkgen": True, "svct": "iCloud"}
 
 
 def H(*parts):
@@ -495,8 +506,9 @@ class GrandSlam:
         self.machine = machine
 
     def _post(self, fields, stage):
-        headers = self.machine.static() | {"Content-Type": "text/x-xml-plist",
-                                         "Accept": "text/x-xml-plist"}
+        headers = self.machine.static() | account_app_headers() | {
+            "X-Apple-App-Info": APP, "Content-Type": "text/x-xml-plist",
+            "Accept": "text/x-xml-plist"}
         result = self.machine.transport.call(self.machine.get_url("gsService"), headers,
             plist({"Header": {"Version": "1.0.1"},
                    "Request": fields | {"cpd": self.machine.cpd()}}), stage=stage)
@@ -504,17 +516,32 @@ class GrandSlam:
         status = apple_status(response, stage)
         return response, status
 
-    def login(self, user, password, code, progress=lambda _: None):
+    def login(self, user, password_supplier, code, progress=lambda _: None):
+        require(isinstance(user, str), "AppleAccount")
         user = user.strip().lower()
-        require(isinstance(user, str) and 0 < len(user) <= 254 and
-                "\n" not in user and "\r" not in user, "AppleAccount")
-        require(isinstance(password, str) and 0 < len(password) <= 1024, "ApplePassword")
+        require(0 < len(user) <= 254 and "\n" not in user and
+                "\r" not in user, "AppleAccount")
+        require(callable(password_supplier), "ApplePasswordSupplier")
+        password = None
         for attempt in range(2):
             srp = Srp()
             r, _ = self._post({"A2k": srp.A_bytes, "o": "init",
                               "ps": ["s2k", "s2k_fo"], "u": user}, "SignInInit")
-            m1 = srp.proof(user, password, r.get("sp"), r.get("s"), r.get("B"), r.get("i"))
-            r, status = self._post({"M1": m1, "c": opaque(r.get("c")),
+            # The first request has no password/proof. Do not even prompt
+            # for a password unless Apple accepts it and supplies a valid challenge.
+            protocol = r.get("sp")
+            require(protocol in ("s2k", "s2k_fo"), "SrpProtocol")
+            salt, server_b = blob(r.get("s"), 128), blob(r.get("B"), 256)
+            require(0 < num(server_b) < N, "SrpServerPublicKey")
+            iterations = integer(r.get("i"), 1, 2_000_000)
+            challenge_id = opaque(r.get("c"))
+            if password is None:
+                progress("Apple accepted sign-in initialization. Password proof is next.")
+                password = password_supplier()
+                require(isinstance(password, str) and 0 < len(password) <= 1024,
+                        "ApplePassword")
+            m1 = srp.proof(user, password, protocol, salt, server_b, iterations)
+            r, status = self._post({"M1": m1, "c": challenge_id,
                                     "o": "complete", "u": user}, "SignInProof")
             spd = srp.decrypt(r.get("M2"), r.get("spd"))
             adsid = opaque(spd.get("adsid"))
@@ -530,19 +557,21 @@ class GrandSlam:
                 # resend if the server omitted the explicit action field.
                 if "au" in status:
                     self.machine.transport.call(self.machine.get_url("trustedDeviceSecondaryAuth"),
-                        self.machine.headers() | {"X-Apple-Identity-Token": identity,
-                                                   "X-Apple-App-Info": APP},
+                        self.machine.headers() | account_app_headers() |
+                        {"X-Apple-Identity-Token": identity, "X-Apple-App-Info": APP},
                         stage="TwoFactorRequest", expect_plist=False)
                 value = code()
                 require(type(value) is str and re.fullmatch(r"[0-9]{6}", value), "VerificationCodeFormat")
                 verified = self.machine.transport.call(self.machine.get_url("validateCode"),
-                    self.machine.headers() | {"X-Apple-Identity-Token": identity,
-                        "X-Apple-App-Info": APP, "security-code": value}, stage="TwoFactorVerify")
+                    self.machine.headers() | account_app_headers() |
+                    {"X-Apple-Identity-Token": identity,
+                     "X-Apple-App-Info": APP, "security-code": value}, stage="TwoFactorVerify")
                 ec = integer(verified.get("ec"), -(2**31), 2**31-1)
                 require(ec == 0, f"TwoFactorVerify.ec={ec}")
                 progress("Trusted-device verification accepted.")
                 continue
             require(hsc in (0, 200), "UnsupportedAppleNextStep")
+            password = None  # no longer needed, not a guarantee of memory zeroization
             key = blob(spd.get("sk"), 32)
             require(len(key) == 32, "DeveloperSessionKey")
             challenge = blob(spd.get("c"))
@@ -606,12 +635,9 @@ def main():
             if args.live_machine:
                 return 0
             user = input("Apple Account: ")
-            password = secret("Apple password (hidden): ")
-            try:
-                session = GrandSlam(machine).login(user, password,
-                    lambda: secret("Trusted-device verification code (hidden): "), print)
-            finally:
-                password = None
+            session = GrandSlam(machine).login(user,
+                lambda: secret("Apple password (hidden): "),
+                lambda: secret("Trusted-device verification code (hidden): "), print)
             teams, quota = session.check_teams()
             print(f"Apple developer service accepted the session. Teams: {teams}.")
             print(f"First-team free-quota match: {'yes' if quota else 'not confirmed'}.")

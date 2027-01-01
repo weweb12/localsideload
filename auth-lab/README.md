@@ -1,6 +1,6 @@
 # LocalSideload direct Apple authentication laboratory
 
-Status: **experimental source implementation; not a Windows-tested release or signing provider**.
+Status: **experimental lab; Windows worker initialization and live Apple machine provisioning confirmed by the user, but account sign-in and free signing are not yet verified.**
 The normal LocalSideload UI and the existing `IPersonalSession` release gate are unchanged.
 
 This is executable authentication logic, not another library inventory. It is an independent
@@ -38,14 +38,15 @@ No Apple binary is included, downloaded or installed by the laboratory.
   installed iTunes version, rather than representing the PC as a Mac. The
   historical CFNetwork user-agent is not a verified modern iTunes client
   implementation. The upstream emulator used a different older Windows client
-  profile; **this one has not been demonstrated to be accepted live**. There
-  is no automatic alternate-profile or Android fallback.
+  profile; this profile has passed live machine provisioning and local OTP generation;
+  account authentication remains unverified. There is no automatic alternate-profile or Android fallback.
 - Only HTTPS to `gsa.apple.com`, `gsd.apple.com`, and
   `developerservices2.apple.com` is allowed, separated by service type.
   Direct `http.client` does not consult proxy environment variables; redirects
   fail rather than being followed. GSA uses only the hash-verified Apple Root CA
   in a dedicated TLS context with hostname verification. Developer services
-  use ordinary OS/Python TLS trust; no Windows root-store modification or TLS
+  use ordinary OS/Python TLS trust, with explicit contexts that do not enable
+  TLS session-key logging from SSLKEYLOGFILE; no Windows root-store modification or TLS
   verification bypass. TLS revocation policy has not been independently audited.
 - Each run has a fresh dedicated guest identity and does not persist credentials,
   session tokens, or ADI state. This is intentional for the first experiment;
@@ -71,7 +72,7 @@ cd auth-lab
 python -m unittest -v test_auth_provider
 ```
 
-18 tests passed (Linux Python 3.12, cryptography 50.0.0). Tests do not contact Apple.
+22 tests passed after the January 1 account-request correction (Linux Python 3.12, cryptography 50.0.0). Tests do not contact Apple.
 An independent synthetic SRP **server** computes the verifier and shared secret,
 validates the host's proof and creates authenticated session/token fixtures.
 The suite exercises both password transforms, 2FA with and without explicit
@@ -80,15 +81,13 @@ tampered GCM tag, duplicate plist keys, invalid public key and PBKDF iteration
 limits, developer read-only endpoint restriction, untrusted URL bags and HTTP
 redirect, root/binary/worker pin failures, pipe cleanup and offline-only mode.
 A synthetic subprocess exercises the actual inherited-pipe implementation.
-Neither the test ADI placeholder nor these fixtures proves genuine Apple
-machine provisioning or current Apple service compatibility.
+The additional tests enforce account-app metadata without changing machine provisioning, early rejection without a password prompt/retry, one password prompt after a valid challenge even with 2FA, and no environment-enabled TLS key log. Fixtures alone do not prove live Apple compatibility.
 
 ## Developer build (not ready for end users)
 
 No GitHub Actions run is required to review the source. The laboratory is not
 part of the existing Windows workflow or the portable LocalSideload app.
-This environment has no Rust or Windows SDK, so the worker is **uncompiled**
-and its Rust unit tests have not run. The user's generated Cargo.lock has now passed a structural source and checksum review and is committed; this is not a complete security audit of every dependency.
+This Linux environment has no Rust or Windows SDK. The user built and tested the worker on Windows, including real DLL initialization and machine provisioning. The user's generated Cargo.lock has now passed a structural source and checksum review and is committed; this is not a complete security audit of every dependency.
 A developer machine with Rust 1.100.1, MSVC/CMake/Ninja/Clang tooling needed
 by Unicorn and Python with the reviewed cryptography dependency is required
 to prepare a dependency lock/cache and compile. Dependency retrieval is a
@@ -130,4 +129,15 @@ No step has been represented as live-tested merely because a fixture passed.
 
 The user installed the exact Rust 1.100.1 x64 MSVC toolchain alongside the unchanged default, confirmed MSVC/CMake/Ninja, and installed LLVM 23.1.7 with the x64 libclang.dll available. Python 3.12.4 with existing cryptography 46.0.3 passed 16 offline host tests; 2 Linux-only synthetic subprocess tests were skipped as designed. No Apple login was attempted.
 
-The uploaded Cargo.lock (format 4; 48,300 bytes, SHA-256 1a5205e14959eb76832fb381e45771c7160dcaf425a7e9c61997b4a625513444) contains 201 package entries, including the root worker, 198 crates.io registry entries with valid-format SHA-256 checksums and two Git crates at the exact pinned revision. All 469 dependency references resolve uniquely; no additional repositories or local path dependencies were found. The `anisette-server` executable crate is absent; upstream's shared `anisette` library includes reqwest, hyper, rustls, quinn and related network-capable dependencies. Their presence is not itself a runtime service or proof of contact. The worker does not call the upstream network API, but the entire transitive dependency source, build scripts, licenses and security advisories have not been fully audited. Do not present this review as an assurance that every dependency is safe. Fetching the pinned crates is a build-time download only, not a third-party Apple authentication service. A real build, offline guest initialization and live machine provisioning remain pending.
+The uploaded Cargo.lock (format 4; 48,300 bytes, SHA-256 1a5205e14959eb76832fb381e45771c7160dcaf425a7e9c61997b4a625513444) contains 201 package entries, including the root worker, 198 crates.io registry entries with valid-format SHA-256 checksums and two Git crates at the exact pinned revision. All 469 dependency references resolve uniquely; no additional repositories or local path dependencies were found. The `anisette-server` executable crate is absent; upstream's shared `anisette` library includes reqwest, hyper, rustls, quinn and related network-capable dependencies. Their presence is not itself a runtime service or proof of contact. The worker does not call the upstream network API, but the entire transitive dependency source, build scripts, licenses and security advisories have not been fully audited. Do not present this review as an assurance that every dependency is safe. Fetching the pinned crates is a build-time download only, not a third-party Apple authentication service. A real Windows build, offline guest initialization and live machine provisioning subsequently succeeded, as recorded below.
+
+
+## January 1, 2027 — live machine success and account-init correction
+
+The user's Windows release compilation, offline real DLL initialization, and two explicit live machine exchanges succeeded; the second was part of SignIn. The account exchange stopped at `SignInInit.ec=-20970`, before an SRP password proof or 2FA. The original host prompted for a password before initiating the exchange, but the init request contained no password or password proof. This response is not evidence that the password was wrong.
+
+The [December 26 xtool report](https://github.com/xtool-org/xtool/issues/566), [merged December 27 correction](https://github.com/xtool-org/xtool/pull/569), and [SideSign PR 17](https://github.com/SideStore/SideSign/pull/17) document an added app-context requirement. Our account requests lacked `capp`, removed the app-name from CPD, and used Setup rather than the requested developer-token app context. The host now names the Xcode service context consistently in the account request headers and CPD, including verification requests; it does not claim the host is a Mac or change the machine provisioning request. It does not use a third-party authentication server. This is an undocumented interoperability protocol, not an officially supported Apple Windows API.
+
+A [January 1 SideInstaller release](https://github.com/FrizzleM/SideInstaller/releases/tag/v2.7.5) also reports a separate new rejection involving its shared serial number. That does not establish our Windows identity is affected, and we do not adopt borrowed serials, identity rotation, or automatic retries. The observed code may still represent an invalid account address or an environment rejection. A successful init is only evidence that Apple supplied the SRP challenge, not authentication or authorization. The password prompt is deferred until after a successful init with validated challenge fields; failure stops before any password prompt. The account check is still limited to read-only developer endpoints. TLS contexts now explicitly load the applicable trust roots without honoring SSLKEYLOGFILE.
+
+No worker binary, dependencies, Apple libraries, machine metadata, workflow triggers, or release UI changed. The existing locally built worker can be reused. All 22 offline Python tests passed; no live network requests were made by the development environment. Real post-patch sign-in, 2FA, accepted developer session, free profile generation, installation, and refresh remain unverified.

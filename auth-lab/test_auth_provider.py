@@ -82,11 +82,13 @@ class FakeWorker:
 class FakeApple:
     def __init__(self, *, tfa=False, explicit=True, protocol="s2k", bad_proof=False,
                  token_error=0, tamper_token=False, quota=10, invalid_bag=False,
-                 wrong_code=False, repeated_tfa=False):
+                 wrong_code=False, repeated_tfa=False, init_error=0,
+                 invalid_challenge=False):
         self.tfa, self.explicit, self.protocol = tfa, explicit, protocol
         self.bad_proof, self.token_error, self.tamper_token = bad_proof, token_error, tamper_token
         self.quota, self.invalid_bag, self.wrong_code = quota, invalid_bag, wrong_code
         self.repeated_tfa = repeated_tfa
+        self.init_error, self.invalid_challenge = init_error, invalid_challenge
         self.verified = False
         self.paths = []
         self.seen_otp = set()
@@ -98,21 +100,31 @@ class FakeApple:
         self.paths.append(stage)
         a.endpoint(url, a.DEV_HOSTS if developer else a.GSA_HOSTS)
         if url == a.LOOKUP:
+            assert headers["X-Apple-Client-App-Name"] == "Setup"
+            assert "X-Apple-I-Client-Bundle-Id" not in headers
             urls = URLS.copy()
             if self.invalid_bag: urls["midFinishProvisioning"] = "https://evil.invalid/finish"
             return {"urls": urls}
         if url == URLS["midStartProvisioning"]:
+            assert headers["X-Apple-Client-App-Name"] == "Setup"
+            assert "X-Apple-I-Client-Bundle-Id" not in headers
             assert plistlib.loads(data)["Request"] == {}
             return {"Response": {"Status": {"ec": 0}, "spim": a.b64(b"fixture-spim")}}
         if url == URLS["midFinishProvisioning"]:
+            assert headers["X-Apple-Client-App-Name"] == "Setup"
+            assert "X-Apple-I-Client-Bundle-Id" not in headers
             assert plistlib.loads(data)["Request"]["cpim"] == a.b64(b"fixture-cpim")
             return {"Response": {"Status": {"ec": 0}, "ptm": a.b64(b"fixture-ptm"),
                    "tk": a.b64(b"fixture-tk"), "X-Apple-I-MD-RINFO": "12345"}}
         if url == URLS["trustedDeviceSecondaryAuth"]:
+            assert headers["X-Apple-Client-App-Name"] == "Xcode"
+            assert headers["X-Apple-I-Client-Bundle-Id"] == "com.apple.dt.Xcode"
             assert not expect_plist
             self._fresh(headers)
             return None
         if url == URLS["validateCode"]:
+            assert headers["X-Apple-Client-App-Name"] == "Xcode"
+            assert headers["X-Apple-I-Client-Bundle-Id"] == "com.apple.dt.Xcode"
             self._fresh(headers)
             assert headers["security-code"] == "123456"
             assert headers["X-Apple-Identity-Token"] == a.b64(f"{ADS}:{IDMS}".encode())
@@ -129,11 +141,26 @@ class FakeApple:
             assert "ios/listAppIds.action" in url and body["teamId"] == TEAM
             return {"resultCode": 0, "maxQuantity": self.quota, "availableQuantity": 5}
         assert url == URLS["gsService"]
+        assert headers["X-Apple-Client-App-Name"] == "Xcode"
+        assert headers["X-Apple-I-Client-Bundle-Id"] == "com.apple.dt.Xcode"
+        assert headers["X-Apple-App-Info"] == a.APP
+        assert headers["X-Apple-I-SRL-NO"] == "0"
         request = plistlib.loads(data)["Request"]
+        assert request["cpd"]["capp"] == "Xcode"
+        assert request["cpd"]["X-Apple-Client-App-Name"] == "Xcode"
+        assert request["cpd"]["X-Apple-I-Client-Bundle-Id"] == "com.apple.dt.Xcode"
+        assert request["cpd"]["X-Apple-I-SRL-NO"] == "0"
         self._fresh(request["cpd"])
         assert request["cpd"]["X-Apple-I-MD-RINFO"] == 12345
         op = request["o"]
         if op == "init":
+            assert set(request) == {"A2k", "o", "ps", "u", "cpd"}
+            assert request["u"] == USER
+            if self.init_error:
+                return {"Response": {"Status": {"ec": self.init_error}}}
+            if self.invalid_challenge:
+                return {"Response": {"Status": {"ec": 0}, "sp": "s2k",
+                                     "s": SALT, "B": b"\0", "i": 1000, "c": "fixture"}}
             self.Araw = request["A2k"]
             self.A = int.from_bytes(self.Araw, "big")
             pw_hash = hash_parts(PASSWORD.encode())
@@ -187,7 +214,7 @@ class ProtocolTests(unittest.TestCase):
             with self.subTest(mode=mode):
                 t,w,m = fixture(protocol=mode)
                 self.assertEqual(w.ops[:3], ["start","finish","otp"])
-                s = a.GrandSlam(m).login(USER,PASSWORD,lambda: self.fail("unexpected code"))
+                s = a.GrandSlam(m).login(USER,lambda: PASSWORD,lambda: self.fail("unexpected code"))
                 self.assertEqual(s.check_teams(),(1,1))
                 self.assertEqual(t.paths[-2:],["DeveloperRead","DeveloperRead"])
 
@@ -195,49 +222,74 @@ class ProtocolTests(unittest.TestCase):
         for explicit in (True,False):
             with self.subTest(explicit=explicit):
                 t,w,m = fixture(tfa=True,explicit=explicit)
-                s = a.GrandSlam(m).login(USER,PASSWORD,lambda: "123456")
+                s = a.GrandSlam(m).login(USER,lambda: PASSWORD,lambda: "123456")
                 self.assertTrue(t.verified)
                 self.assertEqual(t.paths.count("SignInInit"),2)
                 self.assertEqual(t.paths.count("TwoFactorRequest"),int(explicit))
                 self.assertEqual(s.check_teams(),(1,1))
 
+    def test_init_20970_stops_before_password_no_retry(self):
+        t,w,m = fixture(init_error=-20970)
+        with self.assertRaisesRegex(a.AuthError,"SignInInit.ec=-20970"):
+            a.GrandSlam(m).login(USER,lambda: self.fail("password requested prematurely"),
+                                lambda: self.fail("unexpected code"))
+        self.assertEqual(t.paths, ["Lookup","MachineStart","MachineFinish","SignInInit"])
+
+    def test_invalid_init_challenge_stops_before_password(self):
+        t,w,m = fixture(invalid_challenge=True)
+        with self.assertRaisesRegex(a.AuthError,"SrpServerPublicKey"):
+            a.GrandSlam(m).login(USER,lambda: self.fail("password requested prematurely"),
+                                lambda: self.fail("unexpected code"))
+        self.assertEqual(t.paths[-1], "SignInInit")
+
+    def test_password_prompt_after_init_once_even_with_2fa(self):
+        t,w,m = fixture(tfa=True)
+        prompts = []
+        def password():
+            prompts.append(t.paths[-1])
+            return PASSWORD
+        a.GrandSlam(m).login(USER,password,lambda: "123456")
+        self.assertEqual(prompts, ["SignInInit"])
+        self.assertEqual(t.paths.count("SignInInit"),2)
+        self.assertEqual(t.paths.count("SignInProof"),2)
+
     def test_bad_server_proof_stops_before_token(self):
         t,w,m = fixture(bad_proof=True)
         with self.assertRaisesRegex(a.AuthError,"SrpServerProof"):
-            a.GrandSlam(m).login(USER,PASSWORD,lambda: self.fail("must not ask code"))
+            a.GrandSlam(m).login(USER,lambda: PASSWORD,lambda: self.fail("must not ask code"))
         self.assertNotIn("DeveloperToken",t.paths)
 
     def test_developer_rejection_not_retried(self):
         t,w,m = fixture(token_error=-80046)
         with self.assertRaisesRegex(a.AuthError,"DeveloperToken.ec=-80046"):
-            a.GrandSlam(m).login(USER,PASSWORD,lambda: "")
+            a.GrandSlam(m).login(USER,lambda: PASSWORD,lambda: "")
         self.assertEqual(t.paths.count("DeveloperToken"),1)
         self.assertNotIn("DeveloperRead",t.paths)
 
     def test_wrong_code_stops(self):
         t,w,m = fixture(tfa=True,wrong_code=True)
         with self.assertRaisesRegex(a.AuthError,"TwoFactorVerify.ec=-21669"):
-            a.GrandSlam(m).login(USER,PASSWORD,lambda: "123456")
+            a.GrandSlam(m).login(USER,lambda: PASSWORD,lambda: "123456")
         self.assertEqual(t.paths.count("SignInInit"),1)
 
     def test_repeated_code_request_stops(self):
         t,w,m = fixture(tfa=True,repeated_tfa=True)
         with self.assertRaisesRegex(a.AuthError,"RepeatedVerificationRequired"):
-            a.GrandSlam(m).login(USER,PASSWORD,lambda: "123456")
+            a.GrandSlam(m).login(USER,lambda: PASSWORD,lambda: "123456")
         self.assertEqual(t.paths.count("TwoFactorVerify"),1)
 
     def test_tampered_gcm_token_rejected(self):
         t,w,m = fixture(tamper_token=True)
         with self.assertRaisesRegex(a.AuthError,"DeveloperTokenAuthentication"):
-            a.GrandSlam(m).login(USER,PASSWORD,lambda: "")
+            a.GrandSlam(m).login(USER,lambda: PASSWORD,lambda: "")
 
     def test_paid_or_unknown_quota_not_accepted(self):
         t,w,m = fixture(quota=100)
-        self.assertEqual(a.GrandSlam(m).login(USER,PASSWORD,lambda: "").check_teams(),(1,0))
+        self.assertEqual(a.GrandSlam(m).login(USER,lambda: PASSWORD,lambda: "").check_teams(),(1,0))
 
     def test_no_account_mutation_methods(self):
         t,w,m = fixture()
-        s = a.GrandSlam(m).login(USER,PASSWORD,lambda: "")
+        s = a.GrandSlam(m).login(USER,lambda: PASSWORD,lambda: "")
         for op in ("ios/addDevice","ios/submitDevelopmentCSR","ios/addAppId","ios/downloadTeamProvisioningProfile"):
             with self.assertRaisesRegex(a.AuthError,"DeveloperReadOnly"): s.developer(op)
         with self.assertRaises(a.AuthError): s.developer("listTeams",clientId="wrong")
@@ -278,6 +330,18 @@ class ProtocolTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             p=Path(td)/"untrusted.cer"; p.write_bytes(b"wrong")
             with self.assertRaisesRegex(a.AuthError,"AppleRootPinMismatch"): a.DirectApple(p)
+
+    def test_tls_key_logging_not_enabled_from_environment(self):
+        root = Path(__file__).resolve().parents[1]/"engine/sideloader/resources/AppleIncRootCertificate.cer"
+        with tempfile.TemporaryDirectory() as td:
+            keylog = Path(td)/"must-not-be-created.log"
+            with patch.dict(os.environ, {"SSLKEYLOGFILE": str(keylog)}):
+                transport = a.DirectApple(root)
+            for context in (transport.gsa_tls, transport.dev_tls):
+                self.assertIsNone(context.keylog_filename)
+                self.assertTrue(context.check_hostname)
+                self.assertEqual(context.verify_mode, a.ssl.CERT_REQUIRED)
+            self.assertFalse(keylog.exists())
 
     def test_http_redirect_is_not_followed_and_secrets_not_reported(self):
         class Response:
