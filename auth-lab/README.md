@@ -88,15 +88,15 @@ machine provisioning or current Apple service compatibility.
 No GitHub Actions run is required to review the source. The laboratory is not
 part of the existing Windows workflow or the portable LocalSideload app.
 This environment has no Rust or Windows SDK, so the worker is **uncompiled**
-and its Rust unit tests have not run. No reviewed Cargo.lock is present yet.
+and its Rust unit tests have not run. The user's generated Cargo.lock has now passed a structural source and checksum review and is committed; this is not a complete security audit of every dependency.
 A developer machine with Rust 1.100.1, MSVC/CMake/Ninja/Clang tooling needed
 by Unicorn and Python with the reviewed cryptography dependency is required
 to prepare a dependency lock/cache and compile. Dependency retrieval is a
 separate build-time operation, never performed by the runtime. Before building:
 
-1. Review the pinned Rust source, its transitive dependencies and licenses.
-   Generate and review a Cargo.lock and cache dependencies in a controlled
-   developer environment. Commit the reviewed lock before distributing a build.
+1. Use the committed Cargo.lock, whose SHA-256 is pinned in Build-Worker.ps1.
+   In a controlled developer environment, fetch locked dependencies only:
+   `cargo +1.100.1-x86_64-pc-windows-msvc fetch --locked --manifest-path ./adi-worker/Cargo.toml --target x86_64-pc-windows-msvc` from auth-lab. Review dependency licenses and advisories before distribution or real account sign-in.
 2. Run the offline unit tests and build in `Build-Worker.ps1`. This script
    deliberately fails without a lock and a populated cache; it installs nothing.
 3. Review the worker and record its expected SHA-256. On the actual x64 Windows PC,
@@ -125,3 +125,9 @@ Windows compilation + offline real DLL execution -> Apple machine provisioning
 service -> confirm free Personal Team -> integrate the session with the existing
 profile issuance/signing path -> actual signed profile/IPA install and refresh.
 No step has been represented as live-tested merely because a fixture passed.
+
+## User-side Windows preparation and lockfile review (January 2027)
+
+The user installed the exact Rust 1.100.1 x64 MSVC toolchain alongside the unchanged default, confirmed MSVC/CMake/Ninja, and installed LLVM 23.1.7 with the x64 libclang.dll available. Python 3.12.4 with existing cryptography 46.0.3 passed 16 offline host tests; 2 Linux-only synthetic subprocess tests were skipped as designed. No Apple login was attempted.
+
+The uploaded Cargo.lock (format 4; 48,300 bytes, SHA-256 1a5205e14959eb76832fb381e45771c7160dcaf425a7e9c61997b4a625513444) contains 201 package entries, including the root worker, 198 crates.io registry entries with valid-format SHA-256 checksums and two Git crates at the exact pinned revision. All 469 dependency references resolve uniquely; no additional repositories or local path dependencies were found. The `anisette-server` executable crate is absent; upstream's shared `anisette` library includes reqwest, hyper, rustls, quinn and related network-capable dependencies. Their presence is not itself a runtime service or proof of contact. The worker does not call the upstream network API, but the entire transitive dependency source, build scripts, licenses and security advisories have not been fully audited. Do not present this review as an assurance that every dependency is safe. Fetching the pinned crates is a build-time download only, not a third-party Apple authentication service. A real build, offline guest initialization and live machine provisioning remain pending.
