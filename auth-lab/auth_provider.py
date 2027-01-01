@@ -39,12 +39,15 @@ LOOKUP = "https://gsa.apple.com/grandslam/GsService2/lookup"
 DEV = "https://developerservices2.apple.com/services/QH65B2/"
 CLIENT_ID = "XABBG36SBA"
 APP = "com.apple.gs.xcode.auth"
-# The requested developer token is scoped to the Xcode authentication service.
-# Name that client context only on account-authentication requests; keep the
-# real Windows/iTunes machine description and provisioning request unchanged.
+# Describe our actual application independently of the requested developer
+# service token scope (APP). This is not an Apple-registered app identifier.
+APP_NAME = "LocalSideload"
+APP_BUNDLE = "io.github.weweb12.localsideload"
+
+
 def account_app_headers():
-    return {"X-Apple-Client-App-Name": "Xcode",
-            "X-Apple-I-Client-Bundle-Id": "com.apple.dt.Xcode"}
+    return {"X-Apple-Client-App-Name": APP_NAME,
+            "X-Apple-I-Client-Bundle-Id": APP_BUNDLE}
 
 GSA_HOSTS = frozenset(("gsa.apple.com", "gsd.apple.com"))
 DEV_HOSTS = frozenset(("developerservices2.apple.com",))
@@ -331,6 +334,8 @@ class Machine:
         return {
             "X-Mme-Device-Id": str(self.device).upper(),
             "X-Apple-I-MD-LU": self.local_user,
+            # Preserve the confirmed machine setup exchange's no-serial sentinel.
+            # Account requests omit it; never substitute another device's serial.
             "X-Apple-I-SRL-NO": "0",
             "X-Mme-Client-Info": self.client_info,
             "User-Agent": self.user_agent,
@@ -376,21 +381,39 @@ class Machine:
         require(self.routing is not None, "MachineNotProvisioned")
         r = self.worker.call("otp")
         require(integer(r.get("routing"), 1, 2**64-1) == self.routing, "MachineRoutingChanged")
-        mid = b64(decode(r.get("mid")))
+        raw_mid, raw_otp = decode(r.get("mid")), decode(r.get("otp"))
+        # Check, never rewrite, the native Windows GrandSlam format. A valid
+        # envelope is not proof that Apple will accept the underlying identity.
+        require(len(raw_mid) == 60, "MachineIdLength")
+        require(len(raw_otp) == 28 and raw_otp[:8] == bytes.fromhex("0000000500000010")
+                and raw_otp[-4:] == bytes.fromhex("00000002"), "WindowsOtpEnvelopeFormat")
+        mid = b64(raw_mid)
         if self.mid is None:
             self.mid = mid
         require(hmac.compare_digest(mid, self.mid), "MachineIdChanged")
-        return {**self.static(), "X-Apple-I-MD": b64(decode(r.get("otp"))),
+        return {**self.static(), "X-Apple-I-MD": b64(raw_otp),
                 "X-Apple-I-MD-M": mid, "X-Apple-I-MD-RINFO": str(self.routing)}
 
-    def cpd(self):
+    def account_headers(self):
+        # Windows is not an Apple-serialized Mac or iPhone. Omit the zero
+        # sentinel on account requests rather than inventing a serial number.
         h = self.headers()
-        for k in ("User-Agent", "X-Mme-Client-Info", "X-Apple-Client-App-Name"):
-            h.pop(k)
+        h.pop("X-Apple-I-SRL-NO")
+        return h | account_app_headers()
+
+    def cpd(self, headers):
+        # Derive CPD and HTTP headers from one native OTP/time snapshot.
+        # Only explicit fields may enter the plist (no tokens or HTTP metadata).
+        fields = ("X-Mme-Device-Id", "X-Apple-I-MD-LU",
+                  "X-Apple-I-MD", "X-Apple-I-MD-M", "X-Apple-I-Client-Time",
+                  "X-Apple-I-TimeZone", "X-Apple-Locale",
+                  "X-Apple-Client-App-Name", "X-Apple-I-Client-Bundle-Id")
+        h = {k: headers[k] for k in fields}
+        h["X-MMe-Client-Info"] = headers["X-Mme-Client-Info"]
         h["X-Apple-I-MD-RINFO"] = self.routing
-        return h | account_app_headers() | {
-            "capp": "Xcode", "bootstrap": True, "icscrec": True, "loc": "en_US",
-            "pbe": False, "prkgen": True, "svct": "iCloud"}
+        return h | {"capp": APP_NAME, "cbid": APP_BUNDLE,
+                    "bootstrap": True, "icscrec": True, "loc": "en_US",
+                    "pbe": False, "prkgen": True, "svct": "iCloud"}
 
 
 def H(*parts):
@@ -468,7 +491,7 @@ class Session:
                 (op == "ios/listAppIds" and set(fields) == {"teamId"} and
                  isinstance(fields["teamId"], str) and re.fullmatch(r"[A-Z0-9]{10}", fields["teamId"])),
                 "DeveloperReadOnly")
-        headers = self.machine.headers() | {
+        headers = self.machine.account_headers() | {
             "X-Apple-I-Identity-Id": self.adsid, "X-Apple-GS-Token": self.token,
             "X-Apple-App-Info": APP, "Content-Type": "text/x-xml-plist",
             "Accept": "text/x-xml-plist",
@@ -511,12 +534,12 @@ class GrandSlam:
         return {"A2k": srp.A_bytes, "o": "init", "ps": ["s2k", "s2k_fo"], "u": user}
 
     def _request(self, fields, stage):
-        headers = self.machine.static() | account_app_headers() | {
+        headers = self.machine.account_headers() | {
             "X-Apple-App-Info": APP, "Content-Type": "text/x-xml-plist",
             "Accept": "text/x-xml-plist"}
         result = self.machine.transport.call(self.machine.get_url("gsService"), headers,
             plist({"Header": {"Version": "1.0.1"},
-                   "Request": fields | {"cpd": self.machine.cpd()}}), stage=stage)
+                   "Request": fields | {"cpd": self.machine.cpd(headers)}}), stage=stage)
         return dictionary(result.get("Response"))
 
     def _post(self, fields, stage):
@@ -570,13 +593,13 @@ class GrandSlam:
                 # resend if the server omitted the explicit action field.
                 if "au" in status:
                     self.machine.transport.call(self.machine.get_url("trustedDeviceSecondaryAuth"),
-                        self.machine.headers() | account_app_headers() |
+                        self.machine.account_headers() |
                         {"X-Apple-Identity-Token": identity, "X-Apple-App-Info": APP},
                         stage="TwoFactorRequest", expect_plist=False)
                 value = code()
                 require(type(value) is str and re.fullmatch(r"[0-9]{6}", value), "VerificationCodeFormat")
                 verified = self.machine.transport.call(self.machine.get_url("validateCode"),
-                    self.machine.headers() | account_app_headers() |
+                    self.machine.account_headers() |
                     {"X-Apple-Identity-Token": identity,
                      "X-Apple-App-Info": APP, "security-code": value}, stage="TwoFactorVerify")
                 ec = integer(verified.get("ec"), -(2**31), 2**31-1)
@@ -648,6 +671,7 @@ def main():
                               "akd/1.0 CFNetwork/808.1.4")
             machine.provision()
             print("Apple machine provisioning and local OTP generation completed.")
+            print("Native Windows OTP format and platform verified locally.")
             if args.live_machine:
                 return 0
             if args.live_preflight:

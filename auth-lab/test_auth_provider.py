@@ -24,6 +24,12 @@ KEY = bytes(range(32))
 SALT = bytes(range(16))
 CHALLENGE = bytes(range(15))
 TEAM = "FAKE123456"
+FIXTURE_MID = bytes(range(60))
+
+
+def fixture_otp(sequence=1, platform=2, version=5):
+    return (version.to_bytes(4,"big") + (16).to_bytes(4,"big") +
+            sequence.to_bytes(16,"big") + platform.to_bytes(4,"big"))
 URLS = {
     "midStartProvisioning": "https://gsa.apple.com/mock/start",
     "midFinishProvisioning": "https://gsd.apple.com/mock/finish",
@@ -75,8 +81,8 @@ class FakeWorker:
             return {"ok": True, "stage": "ready"}
         assert op == "otp" and self.stage == 2
         self.sequence += 1
-        return {"ok": True, "mid": a.b64(b"fixture-mid"),
-                "otp": a.b64(f"otp-{self.sequence}".encode()), "routing": 12345}
+        return {"ok": True, "mid": a.b64(FIXTURE_MID),
+                "otp": a.b64(fixture_otp(self.sequence)), "routing": 12345}
 
 
 class FakeApple:
@@ -103,35 +109,41 @@ class FakeApple:
         if url == a.LOOKUP:
             assert headers["X-Apple-Client-App-Name"] == "Setup"
             assert "X-Apple-I-Client-Bundle-Id" not in headers
+            assert headers["X-Apple-I-SRL-NO"] == "0"
             urls = URLS.copy()
             if self.invalid_bag: urls["midFinishProvisioning"] = "https://evil.invalid/finish"
             return {"urls": urls}
         if url == URLS["midStartProvisioning"]:
             assert headers["X-Apple-Client-App-Name"] == "Setup"
             assert "X-Apple-I-Client-Bundle-Id" not in headers
+            assert headers["X-Apple-I-SRL-NO"] == "0"
             assert plistlib.loads(data)["Request"] == {}
             return {"Response": {"Status": {"ec": 0}, "spim": a.b64(b"fixture-spim")}}
         if url == URLS["midFinishProvisioning"]:
             assert headers["X-Apple-Client-App-Name"] == "Setup"
             assert "X-Apple-I-Client-Bundle-Id" not in headers
+            assert headers["X-Apple-I-SRL-NO"] == "0"
             assert plistlib.loads(data)["Request"]["cpim"] == a.b64(b"fixture-cpim")
             return {"Response": {"Status": {"ec": 0}, "ptm": a.b64(b"fixture-ptm"),
                    "tk": a.b64(b"fixture-tk"), "X-Apple-I-MD-RINFO": "12345"}}
         if url == URLS["trustedDeviceSecondaryAuth"]:
-            assert headers["X-Apple-Client-App-Name"] == "Xcode"
-            assert headers["X-Apple-I-Client-Bundle-Id"] == "com.apple.dt.Xcode"
+            assert headers["X-Apple-Client-App-Name"] == "LocalSideload"
+            assert headers["X-Apple-I-Client-Bundle-Id"] == "io.github.weweb12.localsideload"
+            assert "X-Apple-I-SRL-NO" not in headers
             assert not expect_plist
             self._fresh(headers)
             return None
         if url == URLS["validateCode"]:
-            assert headers["X-Apple-Client-App-Name"] == "Xcode"
-            assert headers["X-Apple-I-Client-Bundle-Id"] == "com.apple.dt.Xcode"
+            assert headers["X-Apple-Client-App-Name"] == "LocalSideload"
+            assert headers["X-Apple-I-Client-Bundle-Id"] == "io.github.weweb12.localsideload"
             self._fresh(headers)
             assert headers["security-code"] == "123456"
             assert headers["X-Apple-Identity-Token"] == a.b64(f"{ADS}:{IDMS}".encode())
             self.verified = not self.wrong_code
             return {"ec": 0 if self.verified else -21669}
         if developer:
+            assert headers["X-Apple-Client-App-Name"] == "LocalSideload"
+            assert "X-Apple-I-SRL-NO" not in headers
             self._fresh(headers)
             assert headers["X-Apple-GS-Token"] == TOKEN
             assert headers["X-Apple-I-Identity-Id"] == ADS
@@ -142,17 +154,24 @@ class FakeApple:
             assert "ios/listAppIds.action" in url and body["teamId"] == TEAM
             return {"resultCode": 0, "maxQuantity": self.quota, "availableQuantity": 5}
         assert url == URLS["gsService"]
-        assert headers["X-Apple-Client-App-Name"] == "Xcode"
-        assert headers["X-Apple-I-Client-Bundle-Id"] == "com.apple.dt.Xcode"
+        assert headers["X-Apple-Client-App-Name"] == "LocalSideload"
+        assert headers["X-Apple-I-Client-Bundle-Id"] == "io.github.weweb12.localsideload"
         assert headers["X-Apple-App-Info"] == a.APP
-        assert headers["X-Apple-I-SRL-NO"] == "0"
+        assert "X-Apple-I-SRL-NO" not in headers
         request = plistlib.loads(data)["Request"]
-        assert request["cpd"]["capp"] == "Xcode"
-        assert request["cpd"]["X-Apple-Client-App-Name"] == "Xcode"
-        assert request["cpd"]["X-Apple-I-Client-Bundle-Id"] == "com.apple.dt.Xcode"
-        assert request["cpd"]["X-Apple-I-SRL-NO"] == "0"
-        self._fresh(request["cpd"])
-        assert request["cpd"]["X-Apple-I-MD-RINFO"] == 12345
+        cpd = request["cpd"]
+        assert cpd["capp"] == "LocalSideload"
+        assert cpd["cbid"] == "io.github.weweb12.localsideload"
+        assert "X-Apple-I-SRL-NO" not in cpd
+        assert cpd["X-MMe-Client-Info"] == headers["X-Mme-Client-Info"]
+        for key in ("X-Apple-I-MD","X-Apple-I-MD-M","X-Apple-I-MD-LU",
+                    "X-Mme-Device-Id","X-Apple-I-Client-Time","X-Apple-I-TimeZone",
+                    "X-Apple-Locale","X-Apple-Client-App-Name","X-Apple-I-Client-Bundle-Id"):
+            assert cpd[key] == headers[key]
+        assert cpd["X-Apple-I-MD-RINFO"] == int(headers["X-Apple-I-MD-RINFO"]) == 12345
+        assert "X-Apple-GS-Token" not in cpd
+        assert "User-Agent" not in cpd
+        self._fresh(cpd)
         op = request["o"]
         if op == "init":
             assert set(request) == {"A2k", "o", "ps", "u", "cpd"}
@@ -248,6 +267,7 @@ class ProtocolTests(unittest.TestCase):
                 with self.assertRaisesRegex(a.AuthError,"PreflightAlreadyAttempted"):
                     gs.preflight()
                 self.assertEqual(t.paths, ["Lookup","MachineStart","MachineFinish","AccountFreeInit"])
+                self.assertEqual(w.ops, ["start","finish","otp","otp"])
 
     def test_preflight_invalid_status_stops_without_other_requests(self):
         t,w,m = fixture(preflight_ec="not a numeric status")
@@ -436,10 +456,28 @@ for line in sys.stdin:
 
     def test_otp_and_routing_change_rejected(self):
         _,w,m=fixture()
-        with patch.object(w,"call",return_value={"ok":True,"routing":999,"mid":a.b64(b"fixture-mid"),"otp":"AQI="}):
+        with patch.object(w,"call",return_value={"ok":True,"routing":999,"mid":a.b64(FIXTURE_MID),"otp":a.b64(fixture_otp())}):
             with self.assertRaisesRegex(a.AuthError,"MachineRoutingChanged"): m.headers()
-        with patch.object(w,"call",return_value={"ok":True,"routing":12345,"mid":a.b64(b"other"),"otp":"AQI="}):
+        with patch.object(w,"call",return_value={"ok":True,"routing":12345,"mid":a.b64(b"x"*60),"otp":a.b64(fixture_otp())}):
             with self.assertRaisesRegex(a.AuthError,"MachineIdChanged"): m.headers()
+
+    def test_invalid_native_windows_envelopes_never_sent(self):
+        for mid, otp, code in (
+            (b"m"*59, fixture_otp(), "MachineIdLength"),
+            (FIXTURE_MID, b"x"*16, "WindowsOtpEnvelopeFormat"),
+            (FIXTURE_MID, fixture_otp(platform=1), "WindowsOtpEnvelopeFormat"),
+            (FIXTURE_MID, fixture_otp(platform=4), "WindowsOtpEnvelopeFormat"),
+            (FIXTURE_MID, fixture_otp(version=4), "WindowsOtpEnvelopeFormat"),
+            (FIXTURE_MID, fixture_otp()[:4]+b"\0"*4+fixture_otp()[8:], "WindowsOtpEnvelopeFormat"),
+        ):
+            with self.subTest(code=code, length=len(otp)):
+                t,w,m=fixture(preflight_ec=-80002)
+                with patch.object(w,"call",return_value={"ok":True,"routing":12345,
+                             "mid":a.b64(mid),"otp":a.b64(otp)}):
+                    with self.assertRaisesRegex(a.AuthError,code):
+                        a.GrandSlam(m).preflight()
+                self.assertEqual(t.paths,["Lookup","MachineStart","MachineFinish"])
+
 
     def test_offline_mode_does_not_start_any_network(self):
         import io
