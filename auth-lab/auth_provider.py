@@ -504,17 +504,31 @@ class Session:
 class GrandSlam:
     def __init__(self, machine):
         self.machine = machine
+        self._preflight_used = False
 
-    def _post(self, fields, stage):
+    @staticmethod
+    def _init_fields(srp, user):
+        return {"A2k": srp.A_bytes, "o": "init", "ps": ["s2k", "s2k_fo"], "u": user}
+
+    def _request(self, fields, stage):
         headers = self.machine.static() | account_app_headers() | {
             "X-Apple-App-Info": APP, "Content-Type": "text/x-xml-plist",
             "Accept": "text/x-xml-plist"}
         result = self.machine.transport.call(self.machine.get_url("gsService"), headers,
             plist({"Header": {"Version": "1.0.1"},
                    "Request": fields | {"cpd": self.machine.cpd()}}), stage=stage)
-        response = dictionary(result.get("Response"))
-        status = apple_status(response, stage)
-        return response, status
+        return dictionary(result.get("Response"))
+
+    def _post(self, fields, stage):
+        response = self._request(fields, stage)
+        return response, apple_status(response, stage)
+
+    def preflight(self):
+        """One account-free init. Never complete SRP or query the developer service."""
+        require(not self._preflight_used, "PreflightAlreadyAttempted")
+        self._preflight_used = True
+        response = self._request(self._init_fields(Srp(), ""), "AccountFreeInit")
+        return integer(dictionary(response.get("Status")).get("ec"), -(2**31), 2**31-1)
 
     def login(self, user, password_supplier, code, progress=lambda _: None):
         require(isinstance(user, str), "AppleAccount")
@@ -525,8 +539,7 @@ class GrandSlam:
         password = None
         for attempt in range(2):
             srp = Srp()
-            r, _ = self._post({"A2k": srp.A_bytes, "o": "init",
-                              "ps": ["s2k", "s2k_fo"], "u": user}, "SignInInit")
+            r, _ = self._post(self._init_fields(srp, user), "SignInInit")
             # The first request has no password/proof. Do not even prompt
             # for a password unless Apple accepts it and supplies a valid challenge.
             protocol = r.get("sp")
@@ -610,14 +623,17 @@ def main():
     mode = ap.add_mutually_exclusive_group(required=True)
     mode.add_argument("--offline", action="store_true", help="VM initialization only; no network")
     mode.add_argument("--live-machine", action="store_true", help="Apple machine provisioning; no account")
+    mode.add_argument("--live-preflight", action="store_true",
+                      help="Provision once, then send one account-free init; no password or developer requests")
     mode.add_argument("--live-signin", action="store_true", help="Apple sign-in and read-only developer check")
     args = ap.parse_args()
     try:
         require(is_windows_x64(), "WindowsX64Required")
         if not args.offline:
-            require(sys.stdin.isatty() and input(
-                "Contact Apple directly for experimental authentication? Type YES: ") == "YES",
-                "Canceled")
+            prompt = ("Contact Apple directly for one account-free initialization probe? Type YES: "
+                      if args.live_preflight else
+                      "Contact Apple directly for experimental authentication? Type YES: ")
+            require(sys.stdin.isatty() and input(prompt) == "YES", "Canceled")
         with PipeWorker(args.worker, args.coreadi, args.worker_sha256) as worker:
             print("Verified Apple DLL initialized in an isolated local VM.")
             if args.offline:
@@ -633,6 +649,18 @@ def main():
             machine.provision()
             print("Apple machine provisioning and local OTP generation completed.")
             if args.live_machine:
+                return 0
+            if args.live_preflight:
+                print("Sending one sign-in initialization with an empty account field.")
+                ec = GrandSlam(machine).preflight()
+                print(f"Account-free initialization: ec={ec}")
+                if ec == -20970:
+                    print("The same refusal occurs without any Apple Account address.")
+                elif ec == -80002:
+                    print("Apple returned the empty-account response reported by other clients.")
+                else:
+                    print("Apple returned a different status; interpretation is unconfirmed.")
+                print("Diagnostic complete. No account, password, proof, code or developer request was sent.")
                 return 0
             user = input("Apple Account: ")
             session = GrandSlam(machine).login(user,

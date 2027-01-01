@@ -83,12 +83,13 @@ class FakeApple:
     def __init__(self, *, tfa=False, explicit=True, protocol="s2k", bad_proof=False,
                  token_error=0, tamper_token=False, quota=10, invalid_bag=False,
                  wrong_code=False, repeated_tfa=False, init_error=0,
-                 invalid_challenge=False):
+                 invalid_challenge=False, preflight_ec=None):
         self.tfa, self.explicit, self.protocol = tfa, explicit, protocol
         self.bad_proof, self.token_error, self.tamper_token = bad_proof, token_error, tamper_token
         self.quota, self.invalid_bag, self.wrong_code = quota, invalid_bag, wrong_code
         self.repeated_tfa = repeated_tfa
         self.init_error, self.invalid_challenge = init_error, invalid_challenge
+        self.preflight_ec = preflight_ec
         self.verified = False
         self.paths = []
         self.seen_otp = set()
@@ -155,6 +156,9 @@ class FakeApple:
         op = request["o"]
         if op == "init":
             assert set(request) == {"A2k", "o", "ps", "u", "cpd"}
+            if stage == "AccountFreeInit":
+                assert request["u"] == ""
+                return {"Response": {"Status": {"ec": self.preflight_ec}}}
             assert request["u"] == USER
             if self.init_error:
                 return {"Response": {"Status": {"ec": self.init_error}}}
@@ -234,6 +238,49 @@ class ProtocolTests(unittest.TestCase):
             a.GrandSlam(m).login(USER,lambda: self.fail("password requested prematurely"),
                                 lambda: self.fail("unexpected code"))
         self.assertEqual(t.paths, ["Lookup","MachineStart","MachineFinish","SignInInit"])
+
+    def test_preflight_only_one_empty_account_init_even_if_accepted(self):
+        for result in (-20970,-80002,-1,0):
+            with self.subTest(result=result):
+                t,w,m = fixture(preflight_ec=result)
+                gs = a.GrandSlam(m)
+                self.assertEqual(gs.preflight(), result)
+                with self.assertRaisesRegex(a.AuthError,"PreflightAlreadyAttempted"):
+                    gs.preflight()
+                self.assertEqual(t.paths, ["Lookup","MachineStart","MachineFinish","AccountFreeInit"])
+
+    def test_preflight_invalid_status_stops_without_other_requests(self):
+        t,w,m = fixture(preflight_ec="not a numeric status")
+        gs = a.GrandSlam(m)
+        with self.assertRaisesRegex(a.AuthError,"InvalidAppleInteger"):
+            gs.preflight()
+        with self.assertRaisesRegex(a.AuthError,"PreflightAlreadyAttempted"):
+            gs.preflight()
+        self.assertEqual(t.paths[-1], "AccountFreeInit")
+        self.assertEqual(t.paths.count("AccountFreeInit"), 1)
+
+    def test_preflight_cli_never_prompts_for_account_or_password(self):
+        import io
+        from contextlib import redirect_stdout
+        t = FakeApple(preflight_ec=-20970)
+        class Worker(FakeWorker):
+            def __init__(self,*args): super().__init__()
+            def __enter__(self): return self
+            def __exit__(self,*args): pass
+        output = io.StringIO()
+        with patch.object(a,"PipeWorker",Worker), patch.object(a,"is_windows_x64",return_value=True), \
+             patch.object(a,"DirectApple",return_value=t), \
+             patch.object(a.platform,"version",return_value="10.0.12345"), \
+             patch.object(a.sys.stdin,"isatty",return_value=True), \
+             patch("builtins.input",side_effect=["YES"]) as prompt, \
+             patch.object(a,"secret",side_effect=AssertionError("secret prompt")), \
+             patch.object(a.sys,"argv",["auth","--worker","worker","--worker-sha256","0"*64,
+                                     "--coreadi","dll","--root","root","--live-preflight"]), redirect_stdout(output):
+            self.assertEqual(a.main(),0)
+        self.assertEqual(prompt.call_count,1)
+        self.assertIn("Account-free initialization: ec=-20970",output.getvalue())
+        self.assertNotIn(USER,output.getvalue())
+        self.assertEqual(t.paths,["Lookup","MachineStart","MachineFinish","AccountFreeInit"])
 
     def test_invalid_init_challenge_stops_before_password(self):
         t,w,m = fixture(invalid_challenge=True)
