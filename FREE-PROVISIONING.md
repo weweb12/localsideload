@@ -59,3 +59,22 @@ The updated `app/Inspect-AppleDevicesAuth.ps1` inventories both current Store pa
 The build checker now recognizes the exact read-only diagnostic path, which previously could fail because of the prohibition on private Apple DLL names even when used only as inventory labels. It checks both diagnostic scripts for network, dynamic loading, process execution, credential prompts and permissions-changing commands. These source checks are guardrails rather than proof of a complete security audit. The normal application's live authentication remains disabled until an authorized compatible provider is verified. No CI run was started.
 
 User decision: the PWA preview is discontinued as a development target. Work will focus on installing the original native Listen and Note IPA, retaining its original native speech and other features, and safely refreshing it.
+
+
+## January 1, 2027 — modern Store iTunes installed; Windows inventory verified
+
+The user ran the updated static inventory from commit `cd5e930d171eb1594ed5dc6c9846a53b4ad20884` using Windows PowerShell 5.1 on x64 Windows. The in-memory PE export/import and invalid-header self-test passed. Both official Store packages reported status Ok; iTunes was opened successfully.
+
+| Component | Apple Devices | iTunes |
+| --- | --- | --- |
+| Store package | 1.1795.14600.0 | 12139.12003.62022.0 |
+| iTunes executable | — | 12.13.12.3 x64 |
+| CoreADI / CoreADI64 | 7.2.0 x64 | 4.17.0 x64 |
+| CoreFoundation | 1,750,444,0 | 1,750,443,0 |
+| AuthKitWin | 1.0.349.1 x64; 96 exports | Not found in selected inventory |
+
+Apple Devices AuthKitWin includes names for constructing Apple ID request headers, responding to authentication requests, validating credentials and handling two-factor authentication. Names alone do not establish behavior, ABI, supported use, or developer-session compatibility. CoreADI has only two named exports in each inspected package. Do not mix DLLs from these different package versions or change package permissions. The iTunes executable's ordinary static import table did not show AuthKitWin; this does not exclude runtime-resolved components. No Apple DLL was loaded by the inventory, and no account details or signing secrets were accessed.
+
+The next minimal experiment is to have the user sign in themselves in the official iTunes interface with their free Apple Account and complete Apple's own 2FA if requested. No paid subscription, purchase, computer authorization for purchased media, or legacy Apple software is needed for this diagnostic. Report only success or a sanitized error, never passwords, codes, tokens or account screenshots. Successful iTunes sign-in would establish only that Apple's official Windows client can authenticate the account, not that LocalSideload can acquire a Personal Team session or a provisioning profile.
+
+The production authentication provider is still unimplemented; do not enable it based on these results or use another client's stored credentials. Further development requires a verified local interface with explicit account authorization and an accepted developer-services session. A documentation-only update does not require a Windows build. The branch workflow remains manual dispatch only; no CI run was requested.
