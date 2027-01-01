@@ -127,3 +127,19 @@ Get-ChildItem -LiteralPath $p.InstallLocation -Filter 'CoreADI*.dll' -File |
 ```
 
 Implementation status: no live provider was enabled, no user authentication attempted, no provisioning or installation tested, and no CI run requested. This research-only documentation update does not change application behavior.
+
+
+## January 1, 2027 — both installed CoreADI fingerprints confirmed
+
+The user supplied the hashes from the existing Microsoft Store iTunes installation (read-only file inspection). Both files are 1720672 bytes:
+
+| File | SHA-256 | Evidence status |
+| --- | --- | --- |
+| CoreADI.dll | 1a75abd4891fab507a6fae3ab112f42a43da0c45b9e0fec7cbef45b946c7dcae | Exact byte-level match to anisette-server-rs iTunes 12.13.12.3 manifest |
+| CoreADI64.dll | c83a2b4ae2a6abc6a52330527bb6c4c0c6583048973c39f262648731251995ad | Exact match to the file hash published in [AltStore issue #1828](https://github.com/altstoreio/AltStore/issues/1828?timeline_page=1) for AutoSign's October Windows CoreADI experiment |
+
+This is no longer a missing-library or version-identification problem. It does not establish that either DLL will work when run directly on the user's Windows host. The user also confirmed the temporarily imported Apple Root CA is absent from all four checked CurrentUser/LocalMachine Root and Disallowed stores; the official certificate download remains SHA-256 verified.
+
+Additional source evidence: [AutoSign's helper](https://github.com/tignioj/auto-sign/blob/main/SelfHostedAnisette/coreadi-helper.c) uses the Windows DLL through a private dispatcher inside Wine, and its [server](https://github.com/tignioj/auto-sign/blob/main/SelfHostedAnisette/server.py) deliberately clears and restores ADI files **within a separate Wine prefix**. Do not copy that file-clearing behavior onto the actual Windows host; it could disrupt iTunes. [The upstream real-device report](https://github.com/tignioj/auto-sign/blob/main/docs/profile-refresh-verification.md) records two successful 168-hour free-account profile renewals on October 16, 2026 using isolated locally hosted Windows anisette on macOS. It reports a later first install with an existing certificate but not brand-new certificate issuance. This is independent historical evidence that particular Windows-derived authentication data once supported free developer operations, not proof the current Apple services still accept it or that a Windows-native client works. The implementation requires macOS/Xcode/Docker for its documented setup; no such software or service is a requirement for LocalSideload and none has been adopted. Its source license is not established for copying; the two exact hashes are factual compatibility references, not a code import.
+
+The remaining design and validation milestone is an isolated in-process or privately communicating local authentication component that uses only the installed Apple binary, does not write or clear shared Apple machine identity storage, and does not expose authentication material to any server other than Apple. It must establish an actual free developer session before provisioning. If that session is rejected, stop and retain the experimental gate; do not simulate successful issuance. There is no need for more library inventory, certificate import, iTunes login attempts, or an Actions build at present. No executable auth provider was completed in this update; it records the evidence and narrows the unresolved problem.
