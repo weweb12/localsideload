@@ -42,6 +42,13 @@ DEV = "https://developerservices2.apple.com/services/QH65B2/"
 CLIENT_ID = "XABBG36SBA"
 APP = "com.apple.gs.xcode.auth"
 ACCOUNT_GRANT = "com.apple.gs.idms.pet"
+# Optional, unsupported Xcode-protocol compatibility descriptor. This is NOT
+# the host's real OS/model, nor a hardware identifier or attestation. The
+# account sign-in and native Windows ADI never use this descriptor. The
+# November 2026 Apparition report demonstrates it with Android ADI, not
+# Windows ADI; its provider was subsequently disabled. No guarantee.
+COMPAT_CLIENT_INFO = "<Mac15,7> <macOS;27.0;26A5378j> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+COMPAT_USER_AGENT = "akd/1.0 CFNetwork/808.1.4"
 # Describe our actual application independently of the requested developer
 # service token scope (APP). This is not an Apple-registered app identifier.
 APP_NAME = "LocalSideload"
@@ -430,6 +437,21 @@ class Machine:
         h.pop("X-Apple-I-SRL-NO")
         return h | account_app_headers()
 
+    def developer_headers(self, compatibility=False):
+        """Fresh real Windows proof, with optional developer protocol metadata.
+
+        Do not alter the device ID, MID, native OTP platform, routing, local
+        user, serial handling or LocalSideload app identifiers. No alternate
+        provider; use only in the developer-token request and its read-only
+        session calls when explicitly selected before sign-in.
+        """
+        require(type(compatibility) is bool, "DeveloperCompatibilityMode")
+        headers = self.account_headers()
+        if compatibility:
+            headers["X-Mme-Client-Info"] = COMPAT_CLIENT_INFO
+            headers["User-Agent"] = COMPAT_USER_AGENT
+        return headers
+
     def cpd(self, headers):
         # Derive CPD and HTTP headers from one native OTP/time snapshot.
         # Only explicit fields may enter the plist (no tokens or HTTP metadata).
@@ -448,9 +470,10 @@ class Machine:
         """Service-specific CPD, independent of the successful SRP envelope.
 
         Match the field types and allowlist observed in apple-auth 0.1.7's
-        developer exchange. Do not claim an Xcode build, alter the actual
-        Windows profile, copy a serial, or include account credentials here.
-        The application name and bundle remain in the honest HTTP headers.
+        developer exchange. Do not alter the native Windows proof, copy a
+        serial, or include account credentials here. The mode-selected
+        protocol descriptor is consistent with its HTTP counterpart; the
+        real application name and bundle remain in the HTTP headers.
         """
         fields = ("X-Mme-Device-Id", "X-Apple-I-MD-LU", "X-Apple-I-MD",
                   "X-Apple-I-MD-M", "X-Apple-I-MD-RINFO", "X-Apple-I-Client-Time",
@@ -527,9 +550,11 @@ class Srp:
 
 class Session:
     """Short-lived developer session, never serialized or displayed."""
-    def __init__(self, machine, adsid, token):
+    def __init__(self, machine, adsid, token, *, compatibility=False):
+        require(type(compatibility) is bool, "DeveloperCompatibilityMode")
         self.machine = machine
         self.adsid, self.token = opaque(adsid), opaque(token)
+        self._compatibility = compatibility
 
     def developer(self, op, **fields):
         # Deliberately no registration/profile/certificate mutation methods.
@@ -537,7 +562,7 @@ class Session:
                 (op == "ios/listAppIds" and set(fields) == {"teamId"} and
                  isinstance(fields["teamId"], str) and re.fullmatch(r"[A-Z0-9]{10}", fields["teamId"])),
                 "DeveloperReadOnly")
-        headers = self.machine.account_headers() | {
+        headers = self.machine.developer_headers(self._compatibility) | {
             "X-Apple-I-Identity-Id": self.adsid, "X-Apple-GS-Token": self.token,
             "X-Apple-App-Info": APP, "Content-Type": "text/x-xml-plist",
             "Accept": "text/x-xml-plist",
@@ -601,8 +626,10 @@ def require_account_grant(payload):
 
 
 class GrandSlam:
-    def __init__(self, machine):
+    def __init__(self, machine, *, developer_compatibility=False):
+        require(type(developer_compatibility) is bool, "DeveloperCompatibilityMode")
         self.machine = machine
+        self._developer_compatibility = developer_compatibility
         self._preflight_used = False
         self._token_exchange_used = False
 
@@ -623,7 +650,11 @@ class GrandSlam:
             require(set(fields) == {"u", "app", "c", "t", "checksum", "o"} and fields["app"] == [APP],
                     "DeveloperToken.RequestScope")
             self._token_exchange_used = True
-        headers = (self.machine.account_headers() if snapshot is None else snapshot) | {
+        if token_exchange:
+            base_headers = self.machine.developer_headers(self._developer_compatibility)
+        else:
+            base_headers = self.machine.account_headers() if snapshot is None else snapshot
+        headers = base_headers | {
             "X-Apple-App-Info": APP, "Content-Type": "text/x-xml-plist",
             "Accept": "*/*" if token_exchange else "text/x-xml-plist"}
         # Use the canonical Apple service for app-token exchange, not a
@@ -732,6 +763,8 @@ class GrandSlam:
                 return Session(self.machine, adsid, token)
             require_account_grant(spd)
             progress("Apple account grant present. Requesting the developer token once with service-specific data.")
+            if self._developer_compatibility:
+                progress("Using the explicitly selected experimental developer protocol compatibility descriptor.")
             idms = opaque(spd.get("GsIdmsToken"))
             key = blob(spd.get("sk"), 32)
             require(len(key) == 32, "DeveloperSessionKey")
@@ -757,7 +790,7 @@ class GrandSlam:
             token = developer_grant(parse_session(clear, "DeveloperToken"))
             require(token is not None, "DeveloperToken.MissingScope")
             progress("Apple developer-service token decrypted and authenticated.")
-            return Session(self.machine, adsid, token)
+            return Session(self.machine, adsid, token, compatibility=self._developer_compatibility)
         raise AuthError("AccountAuthorizationIncomplete")
 
 
@@ -784,10 +817,18 @@ def main():
     mode.add_argument("--live-preflight", action="store_true",
                       help="Provision once, then send one account-free init; no password or developer requests")
     mode.add_argument("--live-signin", action="store_true", help="Apple sign-in and read-only developer check")
+    mode.add_argument("--live-developer-compatibility", action="store_true",
+                      help="Explicit opt-in: experimental developer protocol descriptor; read-only")
     args = ap.parse_args()
     try:
         require(is_windows_x64(), "WindowsX64Required")
-        if not args.offline:
+        if args.live_developer_compatibility:
+            print("Experimental, unofficial developer protocol compatibility mode.")
+            print("The developer request reports a generic macOS client descriptor, not your real Windows OS.")
+            print("This is unverified for Windows and may be rejected or cause account restrictions.")
+            print("Native Windows machine proof and Apple password/2FA still apply. No third-party auth service.")
+            require(sys.stdin.isatty() and input("Proceed with ONE read-only experiment? Type COMPAT: ") == "COMPAT", "Canceled")
+        elif not args.offline:
             prompt = ("Contact Apple directly for one account-free initialization probe? Type YES: "
                       if args.live_preflight else
                       "Contact Apple directly for experimental authentication? Type YES: ")
@@ -796,9 +837,9 @@ def main():
             print("Verified Apple DLL initialized in an isolated local VM.")
             if args.offline:
                 return 0
-            # Use the installed iTunes version and real Windows version, no
-            # macOS identity or alternate client-profile retry. Live acceptance
-            # of these headers is currently unverified.
+            # Real native Windows provisioning and account authentication.
+            # No alternate profile retry. The optional compatibility descriptor
+            # is restricted to the developer token and its read-only session.
             v = platform.version().split(".")
             require(len(v) >= 3 and all(p.isdigit() for p in v[:3]), "WindowsVersion")
             info = f"<PC> <Windows;{v[0]}.{v[1]}(0,0);{v[2]}> <com.apple.AuthKit/1 (com.apple.iTunes/12.13.12.3)>"
@@ -822,7 +863,7 @@ def main():
                 print("Diagnostic complete. No account, password, proof, code or developer request was sent.")
                 return 0
             user = input("Apple Account: ")
-            session = GrandSlam(machine).login(user,
+            session = GrandSlam(machine, developer_compatibility=args.live_developer_compatibility).login(user,
                 lambda: secret("Apple password (hidden): "),
                 lambda: secret("Trusted-device verification code (hidden): "), print)
             teams, quota = session.check_teams()

@@ -98,7 +98,8 @@ class FakeApple:
                  token_error=0, tamper_token=False, quota=10, invalid_bag=False,
                  wrong_code=False, repeated_tfa=False, init_error=0,
                  invalid_challenge=False, preflight_ec=None, spd_format="xml",
-                 tfa_status="outer", verify_nested=False, conflicting_status=False):
+                 tfa_status="outer", verify_nested=False, conflicting_status=False,
+                 compatibility=False):
         self.tfa, self.explicit, self.protocol = tfa, explicit, protocol
         self.bad_proof, self.token_error, self.tamper_token = bad_proof, token_error, tamper_token
         self.quota, self.invalid_bag, self.wrong_code = quota, invalid_bag, wrong_code
@@ -118,6 +119,9 @@ class FakeApple:
         self.seen_otp = set()
         self.srp_snapshot = None
         self.token_hsc = None
+        self.compatibility = compatibility
+        self.compat_token_seen = False
+        self.original = None
     def _fresh(self, h):
         otp = h["X-Apple-I-MD"]
         assert otp not in self.seen_otp
@@ -125,6 +129,29 @@ class FakeApple:
     def call(self, url, headers, data=None, *, developer=False, stage="Apple", expect_plist=True):
         self.paths.append(stage)
         a.endpoint(url, a.DEV_HOSTS if developer else a.GSA_HOSTS)
+        if url == a.LOOKUP:
+            assert headers["X-Mme-Client-Info"].startswith("<PC> <Windows;")
+            self.original = {k: headers[k] for k in ("X-Mme-Client-Info",
+                "User-Agent", "X-Mme-Device-Id", "X-Apple-I-MD-LU")}
+        if self.original is not None:
+            compat = self.compatibility and (stage == "DeveloperToken" or
+                                               developer and self.compat_token_seen)
+            # Independently verify that only developer metadata changes, not the
+            # local machine/OTP, and that the chosen descriptor stays consistent.
+            assert headers["X-Mme-Client-Info"] == (
+                "<Mac15,7> <macOS;27.0;26A5378j> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+                if compat else self.original["X-Mme-Client-Info"])
+            assert headers["User-Agent"] == ("akd/1.0 CFNetwork/808.1.4"
+                if compat else self.original["User-Agent"])
+            assert headers["X-Mme-Device-Id"] == self.original["X-Mme-Device-Id"]
+            assert headers["X-Apple-I-MD-LU"] == self.original["X-Apple-I-MD-LU"]
+            if "X-Apple-I-MD" in headers:
+                otp = base64.b64decode(headers["X-Apple-I-MD"], validate=True)
+                assert otp[:8] == bytes.fromhex("0000000500000010") and otp[-4:] == bytes.fromhex("00000002")
+                assert base64.b64decode(headers["X-Apple-I-MD-M"], validate=True) == FIXTURE_MID
+                assert headers["X-Apple-I-MD-RINFO"] == "12345"
+            if stage == "DeveloperToken":
+                self.compat_token_seen = compat
         if url == a.LOOKUP:
             assert headers["X-Apple-Client-App-Name"] == "Setup"
             assert "X-Apple-I-Client-Bundle-Id" not in headers
@@ -193,7 +220,6 @@ class FakeApple:
                 "X-Apple-I-Client-Time", "X-Apple-I-TimeZone", "X-Apple-Locale"}
             assert type(cpd["X-Apple-I-MD-RINFO"]) is str
             assert cpd["X-Apple-I-MD-RINFO"] == headers["X-Apple-I-MD-RINFO"] == "12345"
-            assert headers["User-Agent"] == "fixture/1"
             assert "X-Xcode-Version" not in headers
             assert set(request) == {"o", "u", "app", "c", "t", "checksum", "cpd"}
             assert request["c"] == self.token_challenge
@@ -298,6 +324,107 @@ def fixture(**kw):
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_compatibility_only_changes_developer_metadata(self):
+        t,w,m = fixture(tfa=True, compatibility=True)
+        original = (m.client_info, m.user_agent, m.device, m.local_user, m.mid, m.routing)
+        gs = a.GrandSlam(m, developer_compatibility=True)
+        messages = []
+        s = gs.login(USER, lambda: PASSWORD, lambda: "123456", messages.append)
+        self.assertEqual(s.check_teams(), (1,1))
+        self.assertEqual(t.paths.count("DeveloperToken"), 1)
+        self.assertEqual(t.paths.count("TwoFactorVerify"), 1)
+        self.assertTrue(t.compat_token_seen)
+        self.assertEqual((m.client_info, m.user_agent, m.device, m.local_user, m.mid, m.routing), original)
+        self.assertIn("compatibility descriptor", " ".join(messages))
+        self.assertNotIn(TOKEN, " ".join(messages))
+
+    def test_compatibility_refusal_does_not_retry_or_fallback(self):
+        t,w,m = fixture(tfa=True, compatibility=True, token_error=-80046)
+        t.token_hsc = 400
+        gs = a.GrandSlam(m, developer_compatibility=True)
+        with self.assertRaisesRegex(a.AuthError, "DeveloperToken.ec=-80046"):
+            gs.login(USER, lambda: PASSWORD, lambda: "123456")
+        with self.assertRaisesRegex(a.AuthError, "DeveloperToken.AlreadyAttempted"):
+            gs._request({"o":"apptokens","u":ADS,"app":[a.APP],"c":CHALLENGE,
+                         "t":IDMS,"checksum":b"x"*32}, "DeveloperToken")
+        self.assertEqual(t.paths.count("DeveloperToken"), 1)
+        self.assertNotIn("DeveloperRead", t.paths)
+        self.assertEqual(w.ops.count("start"), 1)
+
+    def test_compatibility_requires_valid_account_grant_and_proof(self):
+        for bad_proof, pet, stage in ((True, True, "SrpServerProof"),
+                                      (False, False, "DeveloperToken.AccountGrantUnavailable")):
+            with self.subTest(stage=stage):
+                t,w,m = fixture(compatibility=True, bad_proof=bad_proof)
+                if not pet:
+                    t.pet_grant = None
+                with self.assertRaisesRegex(a.AuthError, stage):
+                    a.GrandSlam(m, developer_compatibility=True).login(USER,lambda: PASSWORD,lambda: self.fail())
+                self.assertNotIn("DeveloperToken", t.paths)
+
+    def test_compatibility_does_not_relabel_inline_developer_grant(self):
+        t,w,m = fixture(compatibility=True)
+        t.grants[a.APP] = {"token": TOKEN}
+        s = a.GrandSlam(m, developer_compatibility=True).login(USER,lambda: PASSWORD,lambda: self.fail())
+        self.assertEqual(s.check_teams(), (1,1))
+        self.assertFalse(t.compat_token_seen)
+        self.assertNotIn("DeveloperToken", t.paths)
+
+    def test_compatibility_cli_requires_distinct_confirmation_before_worker(self):
+        import io
+        from contextlib import redirect_stdout, redirect_stderr
+        for answer in ("YES", "compat", ""):
+            with self.subTest(answer=answer), patch.object(a,"is_windows_x64",return_value=True), \
+                 patch.object(a.sys.stdin, "isatty", return_value=True), \
+                 patch("builtins.input", return_value=answer), \
+                 patch.object(a,"PipeWorker",side_effect=AssertionError("worker")) as worker, \
+                 patch.object(a,"DirectApple",side_effect=AssertionError("network")) as network, \
+                 patch.object(a.sys,"argv",["auth","--worker","worker","--worker-sha256","0"*64,
+                         "--coreadi","dll","--root","root","--live-developer-compatibility"]), \
+                 redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(a.main(),1)
+                self.assertIn("generic macOS client descriptor",output.getvalue())
+                self.assertIn("Canceled", errors.getvalue())
+                worker.assert_not_called()
+                network.assert_not_called()
+
+    def test_compatibility_cli_affirmative_runs_one_read_only_session(self):
+        import io
+        from contextlib import redirect_stdout
+        t = FakeApple(tfa=True, compatibility=True)
+        class Worker(FakeWorker):
+            def __init__(self,*args): super().__init__()
+            def __enter__(self): return self
+            def __exit__(self,*args): pass
+        with patch.object(a,"PipeWorker",Worker), patch.object(a,"is_windows_x64",return_value=True), \
+             patch.object(a,"DirectApple",return_value=t), \
+             patch.object(a.platform,"version",return_value="10.0.12345"), \
+             patch.object(a.sys.stdin,"isatty",return_value=True), \
+             patch("builtins.input",side_effect=["COMPAT",USER]), \
+             patch.object(a,"secret",side_effect=[PASSWORD,"123456"]), \
+             patch.object(a.sys,"argv",["auth","--worker","worker","--worker-sha256","0"*64,
+                        "--coreadi","dll","--root","root","--live-developer-compatibility"]), \
+             redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(a.main(),0)
+        self.assertEqual(t.paths.count("DeveloperToken"),1)
+        self.assertEqual(t.paths[-2:],["DeveloperRead","DeveloperRead"])
+        for private in (PASSWORD, TOKEN, PET, IDMS, USER, "123456"):
+            self.assertNotIn(private,out.getvalue())
+        self.assertIn("First-team free-quota match: yes",out.getvalue())
+
+    def test_compatibility_wrong_code_cannot_request_token(self):
+        t,w,m = fixture(tfa=True, wrong_code=True, compatibility=True)
+        with self.assertRaisesRegex(a.AuthError,"TwoFactorVerify.ec"):
+            a.GrandSlam(m,developer_compatibility=True).login(USER,lambda: PASSWORD,lambda: "123456")
+        self.assertNotIn("DeveloperToken",t.paths)
+
+    def test_compatibility_preflight_is_still_native(self):
+        t,w,m = fixture(compatibility=True, preflight_ec=-80002)
+        gs = a.GrandSlam(m, developer_compatibility=True)
+        self.assertEqual(gs.preflight(), -80002)
+        self.assertFalse(t.compat_token_seen)
+        self.assertNotIn("DeveloperToken", t.paths)
+
     def test_machine_and_full_srp_developer(self):
         for mode in ("s2k","s2k_fo"):
             with self.subTest(mode=mode):
@@ -652,7 +779,7 @@ class ProtocolTests(unittest.TestCase):
 
     def test_untrusted_url_bag_never_contacted(self):
         t,w = FakeApple(invalid_bag=True), FakeWorker()
-        m = a.Machine(t,w,"test","test")
+        m = a.Machine(t,w,"<PC> <Windows;10.0(0,0);TEST> <fixture>","fixture/1")
         with self.assertRaisesRegex(a.AuthError,"UnexpectedAppleEndpoint"): m.provision()
         self.assertEqual(t.paths,["Lookup"])
         self.assertEqual(w.ops,[])

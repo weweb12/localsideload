@@ -355,3 +355,53 @@ Independent corroboration: [Apple Auth issue #2](https://github.com/apple-auth/a
 - Apple's [developer account overview](https://developer.apple.com/help/account/basics/about-your-developer-account/) describes creating the free Personal Team signing resources in Xcode. The documented browser account is not a demonstrated substitute for this flow.
 
 Gate for a new credential-bearing candidate: current reproducible evidence of developer-token issuance (not just OTP/2FA) on a Windows-only setup using its own authorized local provider, direct Apple connections, no paid membership, no remote authentication service, and no borrowed machine identity/token. Obtain the exact software version and redacted success stage; review architecture, privacy and authorization before any live test. Until then, no additional authentication code or retries are justified. This is a documentation-only update, with no workflows or fees requested.
+
+## 2027-01-02 — isolated developer compatibility experiment
+
+The 2026 Apparition investigation documented a past client-compatibility workaround
+for the same developer-token failure: https://blog.illixion.com/2026/10/sideloading-error-80046/.
+Historical changes are visible in
+https://github.com/illixion/Apparition/commit/21775775dd27236a8a40b98894c0ca7afcf87157
+and https://github.com/illixion/Apparition/commit/3c4c1fd2b48cc3ec0fbbac9dd54819bb7d5603d6.
+However, the Android provider was disabled/removed in a later change
+(https://github.com/illixion/Apparition/commit/c5cf9d8b21c4d69dd8cc8b836d3a5ec672a0d087);
+the current upstream README describes a Mac requirement for free Apple Account signing.
+None of those results proves that the present native Windows CoreADI provider will
+obtain a real developer token today.
+
+The new opt-in `DeveloperCompatibility` launcher mode is an isolated, unofficial
+experiment, not an authentication fix demonstrated against live Apple services.
+It presents a published generic macOS **client descriptor** on the developer token
+request and the ensuing read-only developer calls, not the real operating system.
+It deliberately leaves Windows provisioning, native machine proofs, account SRP
+initialization and completion, trusted-device verification, service-specific account
+grant, routing, and application identifiers unchanged. A token already supplied
+by normal sign-in uses the native read-only session. The default SignIn and
+Preflight modes are unchanged. No retries/fallback are added. User consent
+(`COMPAT`, case-sensitive) is required before worker initialization and networking.
+Apple may reject this unsupported client metadata or restrict the account;
+do not run this mode if that risk is unacceptable. Do not repeatedly attempt it.
+
+Validation on the development host: 53/53 mocked Python protocol tests passed,
+including a run with network socket connections and name resolution blocked,
+and Python syntax checks passed. Tests include descriptor scope, unchanged native
+proofs, consent, 2FA, refusal without fallback, and read-only team checks.
+No real Apple request, Windows worker rebuild, account login, signing, installation,
+paid service or GitHub Actions run was performed for this change.
+
+The Windows launcher can use the existing reviewed native worker and its original
+digest with `-Mode DeveloperCompatibility` instead of `-Mode SignIn`.
+If the user elects to test, run once and share only the sanitized stage/error code
+or team/free-quota confirmation. No credentials, verification code, headers,
+request body, device identifier or token should be shared.
+Even successful team access does not mean profile creation or installation works.
+The experimental lab is read-only and not wired into the production installer.
+
+A separate Swift phone app would itself need first-time signing/installing.
+Quill's on-device free-account implementation uses remote anisette helpers
+(https://github.com/NuzProjects/Quill/blob/main/Quill/Services/AppleID/AppleIDAnisette.swift);
+it is not a suitable third-party-server-free bootstrap. A genuine Mac with Xcode
+and the source project can use Apple's supported free Personal Team workflow
+(https://developer.apple.com/help/account/basics/about-your-developer-account).
+Existing valid device-compatible signed IPAs or matching development identity/profile
+imports remain the independent installation path in LocalSideload.
