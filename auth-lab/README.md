@@ -236,3 +236,26 @@ and report only the grant-presence message and final status. Never share
 credentials or response bodies. A second -80046 with no included grant
 means neither path provided developer access for that attempt. Stop there.
 This is a read-only developer check and cannot issue profiles or install an IPA.
+
+
+## January 2, 2027 — live check of the inline developer-grant path
+
+The user's Windows run at 82e53a562b9ffe6667dac9d058a5d90fcbd9e823
+again completed native Windows machine provisioning, password proof,
+trusted-device verification, and the subsequent authenticated account exchange.
+The final account response did not include the requested developer grant.
+The single application-token exchange returned DeveloperToken.ec=-80046; no
+team lookup, signing or installation was attempted.
+
+This eliminates the already-issued grant as a solution for the observed
+session. The account-authentication stage is reproducibly successful, while
+the developer-service authorization remains blocked. A source comparison
+again found the same token-request fields in apple-auth's developer-session
+exchange; header profiles and optional resynchronization behavior differ,
+but no evidence establishes that either difference caused this rejection.
+No raw response, account identifier, password or code is recorded here.
+No new compatible native-Windows token exchange has been demonstrated.
+The current code is unchanged and all 36 offline authentication tests still
+pass in the development environment. There is no reason to rerun this live
+experiment until there is a specific new compatible change or new evidence
+to test. GitHub Actions is manual-only and no workflow was requested.
