@@ -47,11 +47,23 @@ REPARSE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 
 
 @dataclass(frozen=True)
+class LayoutEvidence:
+    executable_sha256: str | None
+    mapped_sections_sha256: str | None
+    named_exports: int
+    ordinal_slots: int
+    account_validation_export: str
+    developer_named_exports: int
+    exports_sha256: str
+
+
+@dataclass(frozen=True)
 class Binary:
     name: str
     architecture: str
     sha256: str
     markers: tuple[str, ...]
+    layout: LayoutEvidence | None = None
 
 
 def _is_link(st: os.stat_result) -> bool:
@@ -62,6 +74,134 @@ def _no_link_path(path: Path) -> bool:
     """Reject reparse points in all ancestors, including the package root."""
     return path.is_absolute() and all(not _is_link(p.lstat()) for p in (path, *path.parents))
 
+
+
+def inspect_layout(data, pe: int, nsections: int, optional: int, optional_size: int, magic: int) -> LayoutEvidence:
+    """Compare static PE image sections and classify named exports without loading.
+    See Microsoft PE format. Certificate/overlay bytes are outside the section
+    fingerprints. Equal fingerprints are not an ABI or live-authorization test.
+    """
+    sectbase = optional + optional_size
+    min_optional = 112 if magic == 0x20b else 96
+    if optional_size < min_optional:
+        raise ValueError("short optional header")
+    sections = []
+    executable = hashlib.sha256()
+    mapped = hashlib.sha256()
+    executable_count = 0
+    for i in range(nsections):
+        at = sectbase + i*40
+        name = data[at:at+8]
+        vsize, va, rawsize, raw = struct.unpack_from("<IIII", data, at+8)
+        flags = struct.unpack_from("<I", data, at+36)[0]
+        if rawsize and (raw < sectbase+nsections*40 or raw+rawsize > len(data)):
+            raise ValueError("invalid section range")
+        if not va or va + max(vsize, rawsize) > 2**32:
+            raise ValueError("invalid section RVA")
+        for _, previous_va, previous_vsize, previous_raw, previous_size, _ in sections:
+            if max(va, previous_va) < min(va+max(vsize,rawsize), previous_va+max(previous_vsize,previous_size)):
+                raise ValueError("overlapping virtual sections")
+            if rawsize and previous_size and max(raw,previous_raw) < min(raw+rawsize, previous_raw+previous_size):
+                raise ValueError("overlapping raw sections")
+        sections.append((name, va, vsize, raw, rawsize, flags))
+        # Do not hash file offsets (repackaging); hash image locations, flags,
+        # section sizes and raw bytes. The certificate and overlay are excluded.
+        descriptor = name + struct.pack("<IIII", va, vsize, rawsize, flags)
+        payload = data[raw:raw+rawsize] if rawsize else b""
+        mapped.update(descriptor)
+        mapped.update(payload)
+        if flags & 0x20000000:  # IMAGE_SCN_MEM_EXECUTE
+            executable_count += 1
+            executable.update(descriptor)
+            executable.update(payload)
+    def rva_offset(rva, size):
+        for _, va, _, raw, rawsize, _ in sections:
+            delta = rva-va
+            if 0 <= delta and 0 <= size <= rawsize-delta:
+                return raw+delta
+        raise ValueError("unmapped export RVA")
+    def classify(rva, exp_rva, exp_size):
+        if not rva:
+            return "null"
+        if exp_rva <= rva < exp_rva+exp_size:
+            return "forwarder"
+        for _, va, vsize, _, rawsize, flags in sections:
+            if va <= rva < va+max(vsize,rawsize):
+                return "executable-section" if flags & 0x20000000 else "nonexecuting-section"
+        return "unmapped"
+    def read_name(rva):
+        offset = rva_offset(rva,1)
+        for size in range(1,513):
+            if offset+size > len(data):
+                break
+            if data[offset+size-1] == 0:
+                if rva_offset(rva,size) != offset:
+                    break
+                return bytes(data[offset:offset+size-1]).decode("ascii")
+        raise ValueError("unterminated export name")
+    count = struct.unpack_from("<I",data,optional+min_optional-4)[0]
+    names = slots = developers = 0
+    auth_kind = "not-exported-by-name"
+    exports = hashlib.sha256()
+    if count:
+        if optional_size < min_optional+8:
+            raise ValueError("short export directory")
+        exp_rva, exp_size = struct.unpack_from("<II",data,optional+min_optional)
+        if exp_rva or exp_size:
+            if not exp_rva or exp_size < 40 or exp_rva+exp_size > 2**32:
+                raise ValueError("bad export directory")
+            e = rva_offset(exp_rva,40)
+            ordinal_base, slots, names, funcs_rva, names_rva, ords_rva = struct.unpack_from("<IIIIII",data,e+16)
+            if slots > 100000 or names > 100000:
+                raise ValueError("export limit")
+            funcs = rva_offset(funcs_rva,4*slots) if slots else 0
+            # Include ordinal slots, not just named exports. Locations are
+            # compared for static layout only, never used to call an export.
+            exports.update(struct.pack("<II",ordinal_base,slots))
+            if slots:
+                exports.update(data[funcs:funcs+4*slots])
+            if names:
+                name_table = rva_offset(names_rva,names*4)
+                ord_table = rva_offset(ords_rva,names*2)
+                for i in range(names):
+                    name = read_name(struct.unpack_from("<I",data,name_table+i*4)[0])
+                    index = struct.unpack_from("<H",data,ord_table+i*2)[0]
+                    if index >= slots:
+                        raise ValueError("bad export ordinal")
+                    rva = struct.unpack_from("<I",data,funcs+index*4)[0]
+                    kind = classify(rva,exp_rva,exp_size)
+                    exports.update(name.encode("ascii") + b"\0" + struct.pack("<I",index))
+                    if "AKValidateAppleIDCredentials" in name:
+                        auth_kind = kind if auth_kind in ("not-exported-by-name",kind) else "multiple-kinds"
+                    if re.search(r"xcode|developer|apptoken",name,re.I):
+                        developers += 1
+    return LayoutEvidence(executable.hexdigest() if executable_count else None,
+                          mapped.hexdigest(),names,slots,auth_kind,developers,exports.hexdigest())
+
+
+def compare_coreadi(packages: dict[str, list[Binary]]) -> list[str]:
+    output = ["Cross-package CoreADI comparison (static only):"]
+    for name in ("coreadi.dll", "coreadi64.dll"):
+        pair = []
+        for package in PACKAGES:
+            matches = [r for r in packages.get(package, []) if r.name == name and r.architecture == "x64"]
+            if len(matches) != 1 or matches[0].layout is None:
+                break
+            pair.append(matches[0])
+        if len(pair) != 2:
+            output.append(f"  {name}: UNKNOWN (both unique x64 layouts required)")
+            continue
+        a,b = pair
+        x,y = a.layout,b.layout
+        if x.executable_sha256 is None or y.executable_sha256 is None:
+            code = "unknown"
+        else:
+            code = "same" if x.executable_sha256 == y.executable_sha256 else "different"
+        mapped = "same" if x.mapped_sections_sha256 == y.mapped_sections_sha256 else "different"
+        exports = "same" if x.exports_sha256 == y.exports_sha256 else "different"
+        output.append(f"  {name}: executable sections={code}; mapped section fingerprints={mapped}; exports={exports}")
+    output.append("  No ABI compatibility or developer token acceptance inferred. Existing worker pin unchanged.")
+    return output
 
 def inspect_buffer(name: str, data) -> Binary:
     """Bounded PE header validation followed by static marker detection."""
@@ -83,7 +223,15 @@ def inspect_buffer(name: str, data) -> Binary:
     for label, marker in MARKERS:
         if data.find(marker.encode("ascii")) >= 0 or data.find(marker.encode("utf-16-le")) >= 0:
             present.append(label)
-    return Binary(name, arches[machine, magic], hashlib.sha256(data).hexdigest(), tuple(present))
+    layout = None
+    if name in ("coreadi.dll", "coreadi64.dll", "authkitwin.dll", "authkit.dll"):
+        try:
+            layout = inspect_layout(data, offset, sections, optional, optional_size, magic)
+        except (ValueError, struct.error, UnicodeError, OverflowError):
+            # A successful basic PE/marker inspection remains valid, but no
+            # conclusions are drawn from a malformed/unavailable layout.
+            pass
+    return Binary(name, arches[machine, magic], hashlib.sha256(data).hexdigest(), tuple(present), layout)
 
 
 def scan(root: Path) -> tuple[list[Binary], bool]:
@@ -284,6 +432,7 @@ def main(argv=None) -> int:
             return 2
         seen.add(name)
     print("LocalSideload | Native provider capability probe (offline)")
+    results = {}
     for name, version, root in args.package:
         print(f"Package: {name} {version}")
         if os.name == "nt":
@@ -301,10 +450,20 @@ def main(argv=None) -> int:
         else:
             rows, partial = scan(Path(root))
             print(f"  Binaries inspected: {len(rows)}")
+        results[name] = rows
         for row in rows:
             print(f"  {row.name} {row.architecture} sha256={row.sha256} markers={','.join(row.markers) or 'none'}")
+            if row.name in ("coreadi.dll", "coreadi64.dll", "authkitwin.dll", "authkit.dll"):
+                if row.layout is None:
+                    print("    PE layout evidence: unavailable")
+                else:
+                    l = row.layout
+                    print(f"    Executable sections SHA256={l.executable_sha256 or 'unavailable'}; mapped sections SHA256={l.mapped_sections_sha256}")
+                    print(f"    Exports: named={l.named_exports}; ordinal slots={l.ordinal_slots}; account-validation={l.account_validation_export}; developer-related names={l.developer_named_exports}")
         for item in summarize(rows, partial):
             print("  " + item)
+    for line in compare_coreadi(results):
+        print(line)
     print("No account, OTP values, session tokens, device identifiers, user paths or signing material read or reported.")
     print("No Apple DLL loaded or called, no network, no package modifications. A marker is not an API contract.")
     return 0

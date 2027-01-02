@@ -517,3 +517,56 @@ functions blocked; Python syntax checks passed. The Windows handle check was
 not run on the development host; the owner must run the corrected probe locally
 to determine whether direct access works. No change was made to the actual
 authentication provider; developer-token issuance remains unresolved.
+
+#### Local direct-path result and comparison investigation (2027-01-02)
+
+The corrected static probe succeeded on the user's Windows PC. It inspected
+10 selected Apple Devices binaries (1.1795.14600.0) and 9 selected Store
+iTunes binaries (12139.12003.62022.0), with zero denied/unverified/unreadable
+paths. AuthKitWin in Apple Devices shows account-validation, anisette-domain,
+and authkit-session markers. Neither package showed the historical AOSKit OTP
+interface nor the developer-service or developer-exchange literals in the
+inspected x64 files. This is not proof that a developer API does not exist.
+The results are static only and no account request was made.
+
+Apple Devices' two x64 CoreADI files have different full-file digests from
+the iTunes equivalents. The existing adi-windows worker dependency pins
+the exact iTunes coreadi.dll SHA-256
+1a75abd4891fab507a6fae3ab112f42a43da0c45b9e0fec7cbef45b946c7dcae
+(https://github.com/fdkevin0/anisette-server-rs/blob/e0bbbd455b5b48528c7973e8beba0b6e35e9fb76/crates/adi-windows/src/lib.rs).
+It cannot safely be pointed to the other files or made compatible merely by
+changing the digest. It runs the selected DLL in an isolated emulation
+runtime, not by calling installed Windows AuthKit directly. Different hashes
+may reflect packaging/signature changes or actual section changes.
+AuthKit's account-validation export is not evidence of a developer-token API.
+
+The extended offline probe compares the two CoreADI variants by executable
+section fingerprint, mapped section fingerprint and export-table fingerprint.
+It reports named export count/ordinal slots and classifies the account
+validation name by section or forwarder; it counts developer-related export
+names, not values or tokens. PE parsing is bounded and rejects malformed
+ranges, overlaps, bad export ordinals, and unterminated names. See
+https://learn.microsoft.com/en-us/windows/win32/debug/pe-format for format
+details. Fingerprints exclude non-section overlay/certificate bytes, so a
+signature-only difference can be distinguished from a different executable
+section. Equal fingerprints do not establish identical entire PE semantics,
+ABI compatibility, server acceptance or safety of executing an alternative.
+No Apple DLL is loaded, no credentials read, no network or package writes.
+
+Current public research still lacks an independently verified local Windows
+free-account developer-token solution after the reported refusal. See
+https://github.com/apple-auth/apple-auth/issues/2 and
+https://github.com/nab138/isideload/issues/44 (both open as reviewed Jan 2);
+https://sideloadly.io/changelog (the latest Sideloadly release describes
+authentication improvements but not the source or verified local-only
+resolution of this exact developer-token issue). A reported Jan 1
+Sideloadly v0.80 Windows login error also shows the newest version is not
+universally reliable. Do not treat a remote Mac solution as local Windows
+support. No further live account experiments or unverified ABI calls.
+
+Validation: all 17 synthetic probe tests passed with socket connect,
+connect_ex, DNS and create_connection blocked; Python syntax checks passed.
+The existing 53 authentication tests also passed. The extended comparison
+needs the real files on the owner's PC. No changes to the existing
+authentication worker, keys, profiles, or installer were made. Free
+provisioning is not fixed. No workflow or paid service is required.
