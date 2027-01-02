@@ -405,3 +405,31 @@ and the source project can use Apple's supported free Personal Team workflow
 (https://developer.apple.com/help/account/basics/about-your-developer-account).
 Existing valid device-compatible signed IPAs or matching development identity/profile
 imports remain the independent installation path in LocalSideload.
+
+### 2027-01-02 live result: compatibility mode rejected
+
+The owner ran the opt-in experiment once on their Windows host. Native
+provisioning and OTP generation, password proof, trusted-device verification,
+and the account grant all succeeded. The single compatibility-mode developer
+token request returned `DeveloperToken.ec=-22410`. No developer token,
+team lookup, signing, profile generation, or installation was confirmed.
+
+This is a failed experiment, not a workaround to repeat. Prior reports associate
+-22410 with a machine identity/client descriptor mismatch:
+https://github.com/nab138/iloader/issues/1304 and
+https://github.com/xtool-org/xtool/issues/538. Those reports use a remote Mac
+anisette provider; they do not demonstrate a Windows-only direct Apple solution.
+The lab already creates a new Windows identity in RAM on every run, with no
+persistent ADI state. Deleting a cache is therefore not a relevant next step here.
+The deliberate developer-stage client descriptor change is a plausible cause
+of the new rejection, but Apple has not published a definitive diagnosis for
+this particular request.
+
+Keep the real native Windows provider intact. Do not repeat either failed
+token-exchange experiment, randomly alter client identities, remove system
+certificates, reset device pairing or revoke signing certificates in response.
+Further live account tests require a materially new, independently evidenced
+local-native authentication approach. The supported no-membership-cost
+alternative remains Xcode Personal Team on a real, authorized Mac with the
+app source, or installation using valid Apple-issued signing material.
+No user credentials, identifiers, token, or account data are recorded here.
