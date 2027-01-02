@@ -299,3 +299,25 @@ and stop after one refusal. Report the final stage and optional hsc value
 only. A successful token and read-only developer-team lookup would still
 need to be followed by verified profile issuance and IPA installation.
 No workflow or dependency changes are needed.
+
+
+## January 2, 2027 — challenge-consistency live test still refused
+
+The user's Windows test at eb1e78d8e878787d7dbee7d1d35b9146a89e6d83
+again completed trusted-device verification and the second password proof.
+Apple did not include the developer grant. The separate request was denied
+with ec=-80046 and hsc=400. This matches the reported response pair in
+[iPASide issue 10](https://github.com/pwnapplehat/iPASide/issues/10).
+That report used a different authentication provider, so the precise server
+rule in our Windows experiment is still unknown. The challenge-consistency
+correction did not resolve developer authorization. No team lookup, signing,
+certificate or profile creation, or installation occurred. No account
+identifier or private authentication material is recorded here.
+
+The 39 synthetic offline tests from the previous commit remain the latest
+test suite result. This is a documentation-only update and no live request
+or build was performed. Further real-account retries without a concrete new
+compatible authorization method will not provide useful evidence. Apple's
+official free Personal Team enrollment documentation describes Xcode;
+the user's free developer registration and agreement are confirmed, but a
+Windows-only Personal Team authorization path is not verified.
