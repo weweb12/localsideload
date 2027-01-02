@@ -573,8 +573,12 @@ class GrandSlam:
     def _init_fields(srp, user):
         return {"A2k": srp.A_bytes, "o": "init", "ps": ["s2k", "s2k_fo"], "u": user}
 
-    def _request(self, fields, stage):
-        headers = self.machine.account_headers() | {
+    def _request(self, fields, stage, *, snapshot=None):
+        # The authenticated SRP init/complete pair can share one native proof
+        # snapshot. Every other transaction obtains its own fresh proof.
+        require(snapshot is None or (stage, fields.get("o")) in
+                (("SignInInit", "init"), ("SignInProof", "complete")), "SrpSnapshotScope")
+        headers = (self.machine.account_headers() if snapshot is None else snapshot) | {
             "X-Apple-App-Info": APP, "Content-Type": "text/x-xml-plist",
             "Accept": "text/x-xml-plist"}
         result = self.machine.transport.call(self.machine.get_url("gsService"), headers,
@@ -582,8 +586,8 @@ class GrandSlam:
                    "Request": fields | {"cpd": self.machine.cpd(headers)}}), stage=stage)
         return dictionary(result.get("Response"))
 
-    def _post(self, fields, stage):
-        response = self._request(fields, stage)
+    def _post(self, fields, stage, *, snapshot=None):
+        response = self._request(fields, stage, snapshot=snapshot)
         return response, apple_status(response, stage)
 
     def preflight(self):
@@ -603,7 +607,11 @@ class GrandSlam:
         verified_account = None
         for attempt in range(2):
             srp = Srp()
-            r, _ = self._post(self._init_fields(srp, user), "SignInInit")
+            # Bind the two messages of this SRP challenge to the same proof
+            # and timestamp. Do not carry this snapshot into a later challenge,
+            # verification transaction or the separate developer token exchange.
+            snapshot = self.machine.account_headers()
+            r, _ = self._post(self._init_fields(srp, user), "SignInInit", snapshot=snapshot)
             # The first request has no password/proof. Do not even prompt
             # for a password unless Apple accepts it and supplies a valid challenge.
             protocol = r.get("sp")
@@ -619,7 +627,8 @@ class GrandSlam:
                         "ApplePassword")
             m1 = srp.proof(user, password, protocol, salt, server_b, iterations)
             r, status = self._post({"M1": m1, "c": challenge_id,
-                                    "o": "complete", "u": user}, "SignInProof")
+                                    "o": "complete", "u": user}, "SignInProof", snapshot=snapshot)
+            del snapshot
             spd = srp.decrypt(r.get("M2"), r.get("spd"))
             adsid = opaque(spd.get("adsid"))
             require(verified_account is None or hmac.compare_digest(verified_account, adsid),
@@ -678,8 +687,15 @@ class GrandSlam:
             require(len(key) == 32, "DeveloperSessionKey")
             challenge = blob(spd.get("c"))
             checksum = hmac.digest(key, b"apptokens"+adsid.encode()+APP.encode(), "sha256")
-            r, _ = self._post({"u": adsid, "app": [APP], "c": challenge,
+            r = self._request({"u": adsid, "app": [APP], "c": challenge,
                                "t": idms, "checksum": checksum, "o": "apptokens"}, "DeveloperToken")
+            status = dictionary(r.get("Status"))
+            hsc = status.get("hsc")
+            # Only display a bounded numeric class, never a response message,
+            # authentication challenge, token, or raw Apple response.
+            if status.get("ec") == -80046 and type(hsc) is int and 0 <= hsc <= 999:
+                progress(f"Apple developer-token refusal class: hsc={hsc}.")
+            apple_status(r, "DeveloperToken")
             encrypted = blob(r.get("et"), MAX_REPLY)
             require(len(encrypted) > 35 and encrypted[:3] == b"XYZ", "DeveloperTokenFormat")
             try:

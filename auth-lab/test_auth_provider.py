@@ -112,6 +112,8 @@ class FakeApple:
         self.verified = False
         self.paths = []
         self.seen_otp = set()
+        self.srp_snapshot = None
+        self.token_hsc = None
     def _fresh(self, h):
         otp = h["X-Apple-I-MD"]
         assert otp not in self.seen_otp
@@ -187,9 +189,11 @@ class FakeApple:
         assert cpd["X-Apple-I-MD-RINFO"] == int(headers["X-Apple-I-MD-RINFO"]) == 12345
         assert "X-Apple-GS-Token" not in cpd
         assert "User-Agent" not in cpd
-        self._fresh(cpd)
         op = request["o"]
         if op == "init":
+            self._fresh(cpd)
+            assert self.srp_snapshot is None
+            self.srp_snapshot = (dict(headers), dict(cpd))
             assert set(request) == {"A2k", "o", "ps", "u", "cpd"}
             if stage == "AccountFreeInit":
                 assert request["u"] == ""
@@ -219,6 +223,8 @@ class FakeApple:
             return {"Response": {"Status": {"ec": 0}, "sp": self.protocol,
                                   "s": SALT, "B": self.Braw, "i": 1000, "c": "fixture"}}
         if op == "complete":
+            assert self.srp_snapshot == (headers, cpd)
+            self.srp_snapshot = None
             assert hmac.compare_digest(request["M1"], self.M1)
             status = {"ec": 0, "hsc": 200}
             session = {"adsid": ADS, "GsIdmsToken": IDMS, "sk": KEY, "c": CHALLENGE}
@@ -240,10 +246,15 @@ class FakeApple:
                 "M2": b"x"*32 if self.bad_proof else hash_parts(self.Araw,self.M1,self.K),
                 "spd": encrypt_spd(self.K, session, self.spd_format)}}
         assert op == "apptokens"
+        assert self.srp_snapshot is None
+        self._fresh(cpd)
         assert request["checksum"] == hmac.digest(KEY, b"apptokens"+ADS.encode()+a.APP.encode(), "sha256")
         assert request["t"] == IDMS and request["app"] == [a.APP]
         if self.token_error:
-            return {"Response": {"Status": {"ec": self.token_error}}}
+            status = {"ec": self.token_error, "em": "sensitive-fixture-response"}
+            if self.token_hsc is not None:
+                status["hsc"] = self.token_hsc
+            return {"Response": {"Status": status}}
         nonce = b"N"*16
         payload = plistlib.dumps({"t": {a.APP: {"token": TOKEN}}})
         if self.fragment_token:
@@ -474,6 +485,44 @@ class ProtocolTests(unittest.TestCase):
         session = a.GrandSlam(m).login(USER,lambda: PASSWORD,lambda: self.fail())
         self.assertEqual(session.check_teams(), (1,1))
         self.assertEqual(t.paths.count("DeveloperToken"),1)
+
+    def test_srp_snapshot_is_challenge_bound_with_fresh_2fa_and_token(self):
+        for tfa in (False, True):
+            with self.subTest(tfa=tfa):
+                t,w,m = fixture(tfa=tfa)
+                clock = iter(f"2027-01-02T00:00:{n:02}Z" for n in range(20))
+                with patch.object(a,"utc",side_effect=lambda: next(clock)):
+                    a.GrandSlam(m).login(USER,lambda: PASSWORD,lambda: "123456")
+                # FakeApple independently asserts exact header and CPD identity
+                # within each SRP pair and unique proofs for other transactions.
+                self.assertEqual(t.paths.count("SignInInit"),1+int(tfa))
+                self.assertEqual(t.paths.count("SignInProof"),1+int(tfa))
+                self.assertEqual(t.paths.count("DeveloperToken"),1)
+                self.assertEqual(w.ops.count("otp"),3+2*int(tfa))
+                self.assertEqual(len(t.seen_otp),2+2*int(tfa))
+
+    def test_srp_snapshot_not_accepted_for_developer_exchange(self):
+        t,w,m = fixture()
+        gs = a.GrandSlam(m)
+        with self.assertRaisesRegex(a.AuthError,"SrpSnapshotScope"):
+            gs._request({"o": "apptokens"}, "DeveloperToken", snapshot=m.account_headers())
+        with self.assertRaisesRegex(a.AuthError,"SrpSnapshotScope"):
+            gs._request({"o": "apptokens"}, "SignInProof", snapshot=m.account_headers())
+        self.assertEqual(t.paths,["Lookup","MachineStart","MachineFinish"])
+
+    def test_developer_refusal_only_reports_safe_numeric_class(self):
+        for hsc in (400, None, "sensitive-fixture-header", True, -1):
+            with self.subTest(hsc=hsc):
+                t,w,m = fixture(tfa=True,token_error=-80046)
+                t.token_hsc = hsc
+                messages = []
+                with self.assertRaisesRegex(a.AuthError,"^DeveloperToken.ec=-80046$"):
+                    a.GrandSlam(m).login(USER,lambda: PASSWORD,lambda: "123456",messages.append)
+                self.assertEqual(t.paths.count("DeveloperToken"),1)
+                self.assertNotIn("DeveloperRead", t.paths)
+                log = " ".join(messages)
+                self.assertNotIn("sensitive-fixture",log)
+                self.assertEqual("hsc=400" in log,hsc == 400)
 
     def test_developer_rejection_not_retried(self):
         t,w,m = fixture(token_error=-80046)

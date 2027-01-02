@@ -259,3 +259,43 @@ The current code is unchanged and all 36 offline authentication tests still
 pass in the development environment. There is no reason to rerun this live
 experiment until there is a specific new compatible change or new evidence
 to test. GitHub Actions is manual-only and no workflow was requested.
+
+
+## January 2, 2027 — registration confirmed and SRP challenge consistency correction
+
+The user confirmed a free Apple Developer account, an accepted developer
+agreement, a completed developer profile, and no App Store Connect access.
+These are consistent with Apple's [free developer account documentation](https://developer.apple.com/help/account/basics/about-your-developer-account/).
+A personal team and developer-token entitlement have not been verified. No
+paid enrollment has been performed or is required for this experiment.
+
+A further source comparison found one concrete protocol difference.
+[apple-auth's GrandSlam login](https://github.com/apple-auth/apple-auth/blob/main/src/client/authentication.cpp)
+constructs one authentication-header/CPD snapshot for both the SRP init and
+complete messages belonging to a single challenge. The historical
+[AltSign authentication implementation](https://github.com/rileytestut/AltSign/blob/master/AltSign/Apple%20API/ALTAppleAPI%2BAuthentication.m)
+also constructs its client data once and uses it for both authentication
+messages. The prior LocalSideload code generated a new native proof and
+timestamp for each message. The revised host keeps the native Windows proof
+and timestamp consistent within one challenge, including the first exchange
+and, independently, the second exchange after successful 2FA. This is a
+protocol consistency experiment, not evidence that this difference caused
+-80046. The machine identity, native OTP format, application identification,
+token scope and TLS checks are unchanged. Fresh proofs are still generated
+for each distinct challenge, code request/verification, developer token
+request and read-only developer operation. A snapshot cannot be passed for
+a developer-token request. No persistent tokens, alternate scopes,
+identity substitution, third-party network service or extra retries were
+introduced. The optional bounded numeric hsc field is displayed on
+-80046 if present; raw Apple responses and messages remain private.
+
+All 39 offline host tests passed on the development Linux environment.
+The synthetic server asserts exact header/CPD equality within each SRP
+challenge, fresh proofs for independent transactions, proper snapshot scope,
+unchanged refusal behavior and redaction. No live credential was submitted
+by the development environment. A single user-authorized Windows test is
+needed to evaluate this specific change; use the existing reviewed worker,
+and stop after one refusal. Report the final stage and optional hsc value
+only. A successful token and read-only developer-team lookup would still
+need to be followed by verified profile issuance and IPA installation.
+No workflow or dependency changes are needed.
