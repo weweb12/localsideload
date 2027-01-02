@@ -1,0 +1,108 @@
+import contextlib
+import io
+from pathlib import Path
+import socket
+import struct
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import native_provider_probe as probe
+
+
+def fixture(*markers, x64=True):
+    data = bytearray(1024)
+    data[:2] = b"MZ"
+    struct.pack_into("<I", data, 60, 128)
+    data[128:132] = b"PE\0\0"
+    struct.pack_into("<HH", data, 132, 0x8664 if x64 else 0x14c, 1)
+    struct.pack_into("<H", data, 148, 240 if x64 else 224)
+    struct.pack_into("<H", data, 152, 0x20b if x64 else 0x10b)
+    payload = b"\0".join(m.encode() if isinstance(m, str) else m for m in markers)
+    data[512:512+len(payload)] = payload
+    return bytes(data)
+
+
+class ProbeTests(unittest.TestCase):
+    def test_markers_and_hash(self):
+        data = fixture("AKValidateAppleIDCredentials", "com.apple.gs.xcode.auth".encode("utf-16-le"), "private-not-reported")
+        r = probe.inspect_buffer("authkitwin.dll", data)
+        self.assertEqual(r.architecture, "x64")
+        self.assertEqual(r.markers, ("account-validation", "developer-service"))
+        self.assertEqual(len(r.sha256), 64)
+        self.assertNotIn("private-not-reported", str(r))
+
+    def test_pe_bounds_and_machine(self):
+        for data in (b"", b"MZ" + bytes(80), fixture()[:100]):
+            with self.assertRaises(ValueError):
+                probe.inspect_buffer("authkitwin.dll", data)
+        self.assertEqual(probe.inspect_buffer("aoskit.dll", fixture(x64=False)).architecture, "x86")
+
+    def test_incomplete_and_no_false_success(self):
+        rows = [probe.inspect_buffer("authkitwin.dll", fixture("AKValidateAppleIDCredentials", "com.apple.gs.xcode.auth", "apptokens"))]
+        summary = probe.summarize(rows, True)
+        self.assertIn("Inventory complete: no", summary)
+        self.assertIn("Native AuthKit account-validation marker: present", summary)
+        self.assertIn("Developer authorization: NOT VERIFIED (no API called).", summary)
+
+    def test_aos_requires_compatible_runtime(self):
+        rows = [probe.inspect_buffer("aoskit.dll", fixture("AOSUtilities", "retrieveOTPHeadersForDSID:")),
+                probe.inspect_buffer("objc.dll", fixture()),
+                probe.inspect_buffer("foundation.dll", fixture(x64=False))]
+        self.assertIn("Historical AOSKit OTP interface markers + runtime: not observed", probe.summarize(rows, False))
+        rows[-1] = probe.inspect_buffer("foundation.dll", fixture())
+        self.assertIn("Historical AOSKit OTP interface markers + runtime: present", probe.summarize(rows, False))
+        self.assertIn("Developer authorization: NOT VERIFIED (no API called).", probe.summarize(rows, False))
+
+    def test_only_allowlisted_binary_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "AuthKitWin.dll").write_bytes(fixture("AKValidateAppleIDCredentials"))
+            (root / "account.json").write_text("secret")
+            (root / "unrelated.dll").write_bytes(fixture("apptokens"))
+            rows, partial = probe.scan(root)
+            self.assertFalse(partial)
+            self.assertEqual([r.name for r in rows], ["authkitwin.dll"])
+
+    def test_symlink_not_followed(self):
+        with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as outside:
+            root = Path(directory)
+            other = Path(outside) / "AuthKitWin.dll"
+            other.write_bytes(fixture("AKValidateAppleIDCredentials"))
+            try:
+                (root / "AuthKitWin.dll").symlink_to(other)
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks unavailable")
+            rows, partial = probe.scan(root)
+            self.assertEqual(rows, [])
+            self.assertTrue(partial)
+
+    def test_bad_file_and_limits(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "AuthKitWin.dll").write_bytes(b"invalid")
+            (root / "CoreADI.dll").write_bytes(fixture())
+            with patch.object(probe, "MAX_FILES", 1):
+                rows, partial = probe.scan(root)
+            self.assertTrue(partial)
+            self.assertLessEqual(len(rows), 1)
+
+    def test_cli_no_paths_no_secrets_no_network(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "AuthKitWin.dll").write_bytes(fixture("AKValidateAppleIDCredentials", "private-not-reported"))
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output), patch.object(socket.socket, "connect", side_effect=AssertionError("network")), patch.object(socket, "getaddrinfo", side_effect=AssertionError("network")):
+                self.assertEqual(probe.main(["--package", "AppleInc.iTunes", "1.2.3.4", str(root)]), 0)
+            self.assertNotIn(str(root), output.getvalue())
+            self.assertNotIn("private-not-reported", output.getvalue())
+            self.assertIn("Developer authorization: NOT VERIFIED", output.getvalue())
+
+    def test_cli_rejects_unknown_package_and_duplicate(self):
+        with contextlib.redirect_stdout(io.StringIO()), patch.object(probe, "scan", side_effect=AssertionError("should not scan")):
+            self.assertEqual(probe.main(["--package", "Unknown", "1.2.3.4", "/tmp"]), 2)
+            self.assertEqual(probe.main(["--package", "AppleInc.iTunes", "1.2.3.4", "/tmp", "--package", "AppleInc.iTunes", "1.2.3.4", "/tmp"]), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -433,3 +433,61 @@ local-native authentication approach. The supported no-membership-cost
 alternative remains Xcode Personal Team on a real, authorized Mac with the
 app source, or installation using valid Apple-issued signing material.
 No user credentials, identifiers, token, or account data are recorded here.
+
+### Native Windows provider investigation (2027-01-02)
+
+The user has no Mac, wants no third-party authentication servers, no paid
+services, no old iCloud and no GitHub Actions runs. The historical native
+Windows AltServer implementation
+(https://github.com/rileytestut/AltServer-Windows/blob/master/AltServer/AnisetteDataManager.cpp)
+loads classic iCloud AOSKit and Objective-C runtime libraries. Its construction
+of client identity is not evidence that a truthful Windows-native provider
+currently receives the developer token. That repository was last pushed
+before the Oct 2026 authentication changes. Do not copy its private patching,
+identity substitutions, or shared system ADI-state handling.
+
+Sideloadly's current public release notes (https://sideloadly.io/changelog)
+mention iTunes-local provisioning, GSA fixes and the rewrite to Rust, but do not
+expose a verified compatible open-source provider implementation for our specific
+developer-token error. Its optional remote mode is outside the requirements.
+The current open reports
+https://github.com/apple-auth/apple-auth/issues/2 and
+https://github.com/nab138/isideload/issues/44 still describe the same native
+Windows proof accepted through 2FA and developer-token rejection. No verified
+replacement local provider was found. Apple's documented free Personal Team
+route is Xcode; its developer web portal is not an alternative free signing API.
+
+The new `Inspect-NativeProvider.ps1` / `native_provider_probe.py` implements an
+offline, bounded provider capability check for the actually installed healthy
+x64 Apple Devices and Store iTunes packages. It examines selected public-facing
+binary names, PE architecture, SHA-256, and presence of fixed static marker
+strings for AuthKit account validation, the historical AOSUtilities OTP
+interface, Objective-C runtime and the developer-service/token-exchange scope.
+The output differentiates native account-authentication clues from developer
+authorization. Binary markers are not proof of an exported callable method,
+ABI, supported account operation, or server acceptance. A missing marker isn't
+proof of absence, especially if the inventory is incomplete.
+
+No library is loaded, no patching, no credential/session or system ADI
+inventory, no network requests, no trust-store changes, and no writes to
+installed package directories. Symlinks/reparse points and oversized/non-PE
+files are excluded; scan bounds and access problems are reported as incomplete.
+The probe's only output is known package names/versions, selected binary names,
+architectures, binary hashes and fixed marker labels, not user's file paths.
+The existing authentication and signing code remains unchanged. This is an
+investigation tool, not a functional alternative free provisioning provider.
+
+From the existing detached worktree after saving any local edits to the named
+files, the owner can fetch and restore just the three new probe files, then run
+`python -B -m unittest -v test_native_provider_probe` and
+`.\Inspect-NativeProvider.ps1` from auth-lab. No previous worker or Rust rebuild,
+Apple sign-in, paid subscription, iCloud install, or workflow is needed. The
+output should be reviewed before a decision to implement any native API calls;
+do not invoke guessed symbols or run another live account test.
+
+Validation: 53/53 existing Python tests and 9/9 new synthetic probe tests passed.
+The new probe tests also passed with socket connect/connect_ex, DNS and
+create_connection blocked. Python syntax checks passed. Windows PowerShell and
+the real installed Apple binaries were not available to the development host,
+so the actual Windows launcher/package inventory must still be tested by the
+owner. This does not establish live developer authorization or IPA installation.
