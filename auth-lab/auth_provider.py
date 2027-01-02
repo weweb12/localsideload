@@ -37,9 +37,11 @@ from cryptography.hazmat.primitives.padding import PKCS7
 PIN = "1a75abd4891fab507a6fae3ab112f42a43da0c45b9e0fec7cbef45b946c7dcae"
 ROOT_PIN = "b0b1730ecbc7ff4505142c49f1295e6eda6bcaed7e2c68c5be91b5a11001f024"
 LOOKUP = "https://gsa.apple.com/grandslam/GsService2/lookup"
+DEVELOPER_TOKEN_URL = "https://gsa.apple.com/grandslam/GsService2"
 DEV = "https://developerservices2.apple.com/services/QH65B2/"
 CLIENT_ID = "XABBG36SBA"
 APP = "com.apple.gs.xcode.auth"
+ACCOUNT_GRANT = "com.apple.gs.idms.pet"
 # Describe our actual application independently of the requested developer
 # service token scope (APP). This is not an Apple-registered app identifier.
 APP_NAME = "LocalSideload"
@@ -442,6 +444,23 @@ class Machine:
                     "bootstrap": True, "icscrec": True, "loc": "en_US",
                     "pbe": False, "prkgen": True, "svct": "iCloud"}
 
+    def developer_token_cpd(self, headers):
+        """Service-specific CPD, independent of the successful SRP envelope.
+
+        Match the field types and allowlist observed in apple-auth 0.1.7's
+        developer exchange. Do not claim an Xcode build, alter the actual
+        Windows profile, copy a serial, or include account credentials here.
+        The application name and bundle remain in the honest HTTP headers.
+        """
+        fields = ("X-Mme-Device-Id", "X-Apple-I-MD-LU", "X-Apple-I-MD",
+                  "X-Apple-I-MD-M", "X-Apple-I-MD-RINFO", "X-Apple-I-Client-Time",
+                  "X-Apple-I-TimeZone", "X-Apple-Locale")
+        data = {k: headers[k] for k in fields}
+        require(data["X-Apple-I-MD-RINFO"] == str(self.routing), "DeveloperToken.Routing")
+        data["X-MMe-Client-Info"] = headers["X-Mme-Client-Info"]
+        return data | {"bootstrap": True, "icscrec": True, "loc": data["X-Apple-Locale"],
+                       "pbe": False, "prkgen": True, "svct": "iCloud"}
+
 
 def H(*parts):
     return hashlib.sha256(b"".join(parts)).digest()
@@ -564,10 +583,28 @@ def developer_grant(payload):
     return opaque(grant.get("token"))
 
 
+def require_account_grant(payload):
+    """SRP proof alone is not an authenticated account-service grant.
+
+    Require a usable PET in the final verified session before requesting a
+    developer token (as apple-auth does). Never send the PET to that endpoint,
+    print it, or persist it. An actual inline developer grant is handled first.
+    """
+    try:
+        grant = dictionary(dictionary(payload.get("t", {})).get(ACCOUNT_GRANT))
+        opaque(grant.get("token"), 32768)
+        expiry = integer(grant.get("expiry", 0), 0, 2**63-1)
+        require(not expiry or expiry > int(datetime.now(timezone.utc).timestamp()*1000),
+                "ExpiredAccountGrant")
+    except AuthError:
+        raise AuthError("DeveloperToken.AccountGrantUnavailable") from None
+
+
 class GrandSlam:
     def __init__(self, machine):
         self.machine = machine
         self._preflight_used = False
+        self._token_exchange_used = False
 
     @staticmethod
     def _init_fields(srp, user):
@@ -578,12 +615,24 @@ class GrandSlam:
         # snapshot. Every other transaction obtains its own fresh proof.
         require(snapshot is None or (stage, fields.get("o")) in
                 (("SignInInit", "init"), ("SignInProof", "complete")), "SrpSnapshotScope")
+        require((stage, fields.get("o")) in (("SignInInit", "init"), ("SignInProof", "complete"),
+                ("AccountFreeInit", "init"), ("DeveloperToken", "apptokens")), "GrandSlamOperationScope")
+        token_exchange = stage == "DeveloperToken"
+        if token_exchange:
+            require(not self._token_exchange_used, "DeveloperToken.AlreadyAttempted")
+            require(set(fields) == {"u", "app", "c", "t", "checksum", "o"} and fields["app"] == [APP],
+                    "DeveloperToken.RequestScope")
+            self._token_exchange_used = True
         headers = (self.machine.account_headers() if snapshot is None else snapshot) | {
             "X-Apple-App-Info": APP, "Content-Type": "text/x-xml-plist",
-            "Accept": "text/x-xml-plist"}
-        result = self.machine.transport.call(self.machine.get_url("gsService"), headers,
+            "Accept": "*/*" if token_exchange else "text/x-xml-plist"}
+        # Use the canonical Apple service for app-token exchange, not a
+        # dynamically supplied alternate destination. The SRP flow is unchanged.
+        url = DEVELOPER_TOKEN_URL if token_exchange else self.machine.get_url("gsService")
+        cpd = self.machine.developer_token_cpd(headers) if token_exchange else self.machine.cpd(headers)
+        result = self.machine.transport.call(url, headers,
             plist({"Header": {"Version": "1.0.1"},
-                   "Request": fields | {"cpd": self.machine.cpd(headers)}}), stage=stage)
+                   "Request": fields | {"cpd": cpd}}), stage=stage)
         return dictionary(result.get("Response"))
 
     def _post(self, fields, stage, *, snapshot=None):
@@ -681,11 +730,12 @@ class GrandSlam:
             if token is not None:
                 progress("Apple included a developer token at sign-in. Checking access.")
                 return Session(self.machine, adsid, token)
-            progress("No developer token included at sign-in. Requesting it once from Apple.")
+            require_account_grant(spd)
+            progress("Apple account grant present. Requesting the developer token once with service-specific data.")
             idms = opaque(spd.get("GsIdmsToken"))
             key = blob(spd.get("sk"), 32)
             require(len(key) == 32, "DeveloperSessionKey")
-            challenge = blob(spd.get("c"))
+            challenge = blob(spd.get("c"), 4096)
             checksum = hmac.digest(key, b"apptokens"+adsid.encode()+APP.encode(), "sha256")
             r = self._request({"u": adsid, "app": [APP], "c": challenge,
                                "t": idms, "checksum": checksum, "o": "apptokens"}, "DeveloperToken")
@@ -696,6 +746,8 @@ class GrandSlam:
             if status.get("ec") == -80046 and type(hsc) is int and 0 <= hsc <= 999:
                 progress(f"Apple developer-token refusal class: hsc={hsc}.")
             apple_status(r, "DeveloperToken")
+            require(integer(status.get("hsc", 0), 0, 999) in (0, 200),
+                    "DeveloperToken.UnexpectedResponseStatus")
             encrypted = blob(r.get("et"), MAX_REPLY)
             require(len(encrypted) > 35 and encrypted[:3] == b"XYZ", "DeveloperTokenFormat")
             try:
@@ -782,6 +834,9 @@ def main():
         if isinstance(exc, AuthError) and str(exc) == "DeveloperToken.ec=-80046":
             print("Apple declined the developer token after account sign-in. "
                   "No team lookup or signing attempted. Do not repeat sign-in.", file=sys.stderr)
+        if isinstance(exc, AuthError) and str(exc) == "DeveloperToken.AccountGrantUnavailable":
+            print("Apple verified the password but a usable account grant was not present. "
+                  "No developer token was requested. Do not repeat sign-in.", file=sys.stderr)
         # Only our fixed errors contain no raw Apple response, paths or credentials.
         print(f"Stopped: {exc if isinstance(exc, AuthError) else 'Canceled'}.", file=sys.stderr)
         return 1

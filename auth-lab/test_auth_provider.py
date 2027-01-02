@@ -19,6 +19,7 @@ USER = "fixture@example.invalid"
 PASSWORD = "synthetic-password-not-an-account"
 ADS = "123456789"
 TOKEN = "fake-developer-token"
+PET = "synthetic-account-grant-not-a-developer-token"
 IDMS = "fake-idms-token"
 KEY = bytes(range(32))
 SALT = bytes(range(16))
@@ -107,6 +108,9 @@ class FakeApple:
         self.spd_format, self.tfa_status = spd_format, tfa_status
         self.verify_nested, self.conflicting_status = verify_nested, conflicting_status
         self.grants = {}
+        self.pet_grant = {"token": PET, "expiry": 4102444800000}
+        self.token_challenge = CHALLENGE
+        self.reply_hsc = 200
         self.changed_account = False
         self.fragment_token = False
         self.verified = False
@@ -171,25 +175,45 @@ class FakeApple:
                 return {"resultCode": 0, "teams": [{"teamId": TEAM}]}
             assert "ios/listAppIds.action" in url and body["teamId"] == TEAM
             return {"resultCode": 0, "maxQuantity": self.quota, "availableQuantity": 5}
-        assert url == URLS["gsService"]
+        assert url == (a.DEVELOPER_TOKEN_URL if stage == "DeveloperToken" else URLS["gsService"])
         assert headers["X-Apple-Client-App-Name"] == "LocalSideload"
         assert headers["X-Apple-I-Client-Bundle-Id"] == "io.github.weweb12.localsideload"
         assert headers["X-Apple-App-Info"] == a.APP
         assert "X-Apple-I-SRL-NO" not in headers
         request = plistlib.loads(data)["Request"]
         cpd = request["cpd"]
-        assert cpd["capp"] == "LocalSideload"
-        assert cpd["cbid"] == "io.github.weweb12.localsideload"
+        op = request["o"]
+        if op == "apptokens":
+            # Exact independently transcribed developer-envelope schema from
+            # the pinned upstream reference; not the account-init schema.
+            assert stage == "DeveloperToken" and headers["Accept"] == "*/*"
+            assert set(cpd) == {"bootstrap", "icscrec", "loc", "pbe", "prkgen", "svct",
+                "X-Apple-I-MD", "X-Apple-I-MD-M", "X-Apple-I-MD-LU",
+                "X-Apple-I-MD-RINFO", "X-Mme-Device-Id", "X-MMe-Client-Info",
+                "X-Apple-I-Client-Time", "X-Apple-I-TimeZone", "X-Apple-Locale"}
+            assert type(cpd["X-Apple-I-MD-RINFO"]) is str
+            assert cpd["X-Apple-I-MD-RINFO"] == headers["X-Apple-I-MD-RINFO"] == "12345"
+            assert headers["User-Agent"] == "fixture/1"
+            assert "X-Xcode-Version" not in headers
+            assert set(request) == {"o", "u", "app", "c", "t", "checksum", "cpd"}
+            assert request["c"] == self.token_challenge
+            assert PET not in repr(request) and PET not in repr(headers)
+        else:
+            assert headers["Accept"] == "text/x-xml-plist"
+            assert cpd["capp"] == "LocalSideload"
+            assert cpd["cbid"] == "io.github.weweb12.localsideload"
+            assert cpd["X-Apple-Client-App-Name"] == headers["X-Apple-Client-App-Name"]
+            assert cpd["X-Apple-I-Client-Bundle-Id"] == headers["X-Apple-I-Client-Bundle-Id"]
+            assert type(cpd["X-Apple-I-MD-RINFO"]) is int
+            assert cpd["X-Apple-I-MD-RINFO"] == int(headers["X-Apple-I-MD-RINFO"]) == 12345
         assert "X-Apple-I-SRL-NO" not in cpd
         assert cpd["X-MMe-Client-Info"] == headers["X-Mme-Client-Info"]
         for key in ("X-Apple-I-MD","X-Apple-I-MD-M","X-Apple-I-MD-LU",
                     "X-Mme-Device-Id","X-Apple-I-Client-Time","X-Apple-I-TimeZone",
-                    "X-Apple-Locale","X-Apple-Client-App-Name","X-Apple-I-Client-Bundle-Id"):
+                    "X-Apple-Locale"):
             assert cpd[key] == headers[key]
-        assert cpd["X-Apple-I-MD-RINFO"] == int(headers["X-Apple-I-MD-RINFO"]) == 12345
         assert "X-Apple-GS-Token" not in cpd
         assert "User-Agent" not in cpd
-        op = request["o"]
         if op == "init":
             self._fresh(cpd)
             assert self.srp_snapshot is None
@@ -227,8 +251,10 @@ class FakeApple:
             self.srp_snapshot = None
             assert hmac.compare_digest(request["M1"], self.M1)
             status = {"ec": 0, "hsc": 200}
-            session = {"adsid": ADS, "GsIdmsToken": IDMS, "sk": KEY, "c": CHALLENGE}
-            session["t"] = self.grants
+            session = {"adsid": ADS, "GsIdmsToken": IDMS, "sk": KEY, "c": self.token_challenge}
+            session["t"] = dict(self.grants)
+            if self.pet_grant is not None and (not self.tfa or self.verified):
+                session["t"][a.ACCOUNT_GRANT] = self.pet_grant
             if self.verified and self.changed_account:
                 session["adsid"] = "other"
             if self.tfa and (not self.verified or self.repeated_tfa):
@@ -261,7 +287,7 @@ class FakeApple:
             payload = payload[payload.index(b"<dict>"):payload.rindex(b"</dict>")+7]
         enc = b"XYZ"+nonce+AESGCM(KEY).encrypt(nonce, payload, b"XYZ")
         if self.tamper_token: enc = enc[:-1]+bytes([enc[-1]^1])
-        return {"Response": {"Status": {"ec": 0}, "et": enc}}
+        return {"Response": {"Status": {"ec": 0, "hsc": self.reply_hsc}, "et": enc}}
 
 
 def fixture(**kw):
@@ -485,6 +511,71 @@ class ProtocolTests(unittest.TestCase):
         session = a.GrandSlam(m).login(USER,lambda: PASSWORD,lambda: self.fail())
         self.assertEqual(session.check_teams(), (1,1))
         self.assertEqual(t.paths.count("DeveloperToken"),1)
+
+    def test_final_account_grant_required_before_token_exchange(self):
+        for grant in (None, {}, {"token": ""}, {"token": "bad\r\nheader"},
+                      {"token": PET, "expiry": 1}, {"token": PET, "expiry": True}):
+            with self.subTest(grant_present=grant is not None):
+                t,w,m = fixture(tfa=True)
+                t.pet_grant = grant
+                messages = []
+                with self.assertRaisesRegex(a.AuthError,"^DeveloperToken.AccountGrantUnavailable$"):
+                    a.GrandSlam(m).login(USER,lambda: PASSWORD,lambda: "123456",messages.append)
+                self.assertTrue(t.verified)
+                self.assertEqual(t.paths.count("SignInProof"),2)
+                self.assertNotIn("DeveloperToken",t.paths)
+                self.assertNotIn("DeveloperRead",t.paths)
+                for secret in (PET,USER,PASSWORD,ADS,IDMS,"123456"):
+                    self.assertNotIn(secret," ".join(messages))
+
+    def test_fully_authenticated_inline_developer_grant_needs_no_extra_exchange(self):
+        t,w,m = fixture(tfa=True)
+        t.pet_grant = None
+        t.grants = {a.APP: {"token": TOKEN}}
+        session = a.GrandSlam(m).login(USER,lambda: PASSWORD,lambda: "123456")
+        self.assertEqual(session.check_teams(),(1,1))
+        self.assertNotIn("DeveloperToken",t.paths)
+
+    def test_token_challenge_bounds_checked_before_request(self):
+        for challenge in (b"", b"x"*4097, "not-binary"):
+            t,w,m = fixture()
+            t.token_challenge = challenge
+            with self.assertRaisesRegex(a.AuthError,"InvalidAppleField"):
+                a.GrandSlam(m).login(USER,lambda: PASSWORD,lambda: self.fail())
+            self.assertNotIn("DeveloperToken",t.paths)
+
+    def test_developer_status_conflict_cannot_reach_team_lookup(self):
+        for hsc in (400,434,409,True,"200"):
+            t,w,m = fixture()
+            t.reply_hsc = hsc
+            with self.assertRaises(a.AuthError):
+                a.GrandSlam(m).login(USER,lambda: PASSWORD,lambda: self.fail())
+            self.assertEqual(t.paths.count("DeveloperToken"),1)
+            self.assertNotIn("DeveloperRead",t.paths)
+
+    def test_token_exchange_guard_blocks_repeat_and_alternate_scope(self):
+        t,w,m = fixture(token_error=-80046)
+        gs = a.GrandSlam(m)
+        with self.assertRaisesRegex(a.AuthError,"DeveloperToken.RequestScope"):
+            gs._request({"o":"apptokens","u":ADS,"app":["another-service"],"c":CHALLENGE,
+                         "t":IDMS,"checksum":b"x"*32},"DeveloperToken")
+        self.assertNotIn("DeveloperToken",t.paths)
+        with self.assertRaisesRegex(a.AuthError,"DeveloperToken.ec=-80046"):
+            gs.login(USER,lambda: PASSWORD,lambda: self.fail())
+        with self.assertRaisesRegex(a.AuthError,"DeveloperToken.AlreadyAttempted"):
+            gs._request({"o":"apptokens","u":ADS,"app":[a.APP],"c":CHALLENGE,
+                         "t":IDMS,"checksum":b"x"*32},"DeveloperToken")
+        self.assertEqual(t.paths.count("DeveloperToken"),1)
+
+    def test_apple_resync_refusal_is_not_retried_or_reprovisioned(self):
+        t,w,m = fixture(token_error=-22421)
+        t.token_hsc = 434
+        with self.assertRaisesRegex(a.AuthError,"DeveloperToken.ec=-22421"):
+            a.GrandSlam(m).login(USER,lambda: PASSWORD,lambda: self.fail())
+        self.assertEqual(t.paths.count("DeveloperToken"),1)
+        self.assertEqual(w.ops.count("start"),1)
+        self.assertEqual(w.ops.count("finish"),1)
+        self.assertNotIn("DeveloperRead",t.paths)
 
     def test_srp_snapshot_is_challenge_bound_with_fresh_2fa_and_token(self):
         for tfa in (False, True):
