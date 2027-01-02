@@ -106,6 +106,9 @@ class FakeApple:
         self.preflight_ec = preflight_ec
         self.spd_format, self.tfa_status = spd_format, tfa_status
         self.verify_nested, self.conflicting_status = verify_nested, conflicting_status
+        self.grants = {}
+        self.changed_account = False
+        self.fragment_token = False
         self.verified = False
         self.paths = []
         self.seen_otp = set()
@@ -219,6 +222,9 @@ class FakeApple:
             assert hmac.compare_digest(request["M1"], self.M1)
             status = {"ec": 0, "hsc": 200}
             session = {"adsid": ADS, "GsIdmsToken": IDMS, "sk": KEY, "c": CHALLENGE}
+            session["t"] = self.grants
+            if self.verified and self.changed_account:
+                session["adsid"] = "other"
             if self.tfa and (not self.verified or self.repeated_tfa):
                 if self.tfa_status == "outer":
                     status["hsc"] = 409
@@ -239,8 +245,10 @@ class FakeApple:
         if self.token_error:
             return {"Response": {"Status": {"ec": self.token_error}}}
         nonce = b"N"*16
-        enc = b"XYZ"+nonce+AESGCM(KEY).encrypt(nonce, plistlib.dumps(
-            {"t": {a.APP: {"token": TOKEN}}}), b"XYZ")
+        payload = plistlib.dumps({"t": {a.APP: {"token": TOKEN}}})
+        if self.fragment_token:
+            payload = payload[payload.index(b"<dict>"):payload.rindex(b"</dict>")+7]
+        enc = b"XYZ"+nonce+AESGCM(KEY).encrypt(nonce, payload, b"XYZ")
         if self.tamper_token: enc = enc[:-1]+bytes([enc[-1]^1])
         return {"Response": {"Status": {"ec": 0}, "et": enc}}
 
@@ -422,6 +430,50 @@ class ProtocolTests(unittest.TestCase):
         with self.assertRaisesRegex(a.AuthError,"SrpServerProof"):
             a.GrandSlam(m).login(USER,lambda: PASSWORD,lambda: self.fail("must not ask code"))
         self.assertNotIn("DeveloperToken",t.paths)
+
+    def test_inline_developer_grant_after_2fa_only(self):
+        t,w,m = fixture(tfa=True, spd_format="fragment")
+        t.grants = {a.APP: {"token": TOKEN, "expiry": 4102444800000}}
+        messages = []
+        session = a.GrandSlam(m).login(USER,lambda: PASSWORD,lambda: "123456",messages.append)
+        self.assertTrue(t.verified)
+        self.assertEqual(t.paths.count("SignInProof"), 2)
+        self.assertNotIn("DeveloperToken", t.paths)
+        self.assertEqual(session.check_teams(), (1,1))
+        for secret in (TOKEN, USER, PASSWORD, ADS, IDMS, "123456"):
+            self.assertNotIn(secret, " ".join(messages))
+
+    def test_other_grant_and_developer_refusal_after_2fa(self):
+        t,w,m = fixture(tfa=True,token_error=-80046)
+        t.grants = {"com.apple.gs.appleid.auth": {"token": "other"}}
+        with self.assertRaisesRegex(a.AuthError, "DeveloperToken.ec=-80046"):
+            a.GrandSlam(m).login(USER,lambda: PASSWORD,lambda: "123456")
+        self.assertTrue(t.verified)
+        self.assertEqual(t.paths.count("DeveloperToken"),1)
+        self.assertNotIn("DeveloperRead",t.paths)
+
+    def test_grant_requires_same_account_and_accepted_verification(self):
+        for changed, error in ((True,"VerificationAccountChanged"),(False,"TwoFactorVerify.ec")):
+            t,w,m = fixture(tfa=True,wrong_code=not changed)
+            t.changed_account = changed
+            t.grants = {a.APP: {"token": TOKEN}}
+            with self.assertRaisesRegex(a.AuthError,error):
+                a.GrandSlam(m).login(USER,lambda: PASSWORD,lambda: "123456")
+            self.assertNotIn("DeveloperToken",t.paths)
+            self.assertNotIn("DeveloperRead",t.paths)
+
+    def test_bad_developer_grants_rejected(self):
+        for grant in ({"token":TOKEN,"expiry":1},{"token":TOKEN,"expiry":True},
+                      {"token":""},{"token":"bad\r\nheader"},None):
+            with self.assertRaises(a.AuthError):
+                a.developer_grant({"t":{a.APP:grant}})
+
+    def test_authenticated_developer_fragment(self):
+        t,w,m = fixture()
+        t.fragment_token = True
+        session = a.GrandSlam(m).login(USER,lambda: PASSWORD,lambda: self.fail())
+        self.assertEqual(session.check_teams(), (1,1))
+        self.assertEqual(t.paths.count("DeveloperToken"),1)
 
     def test_developer_rejection_not_retried(self):
         t,w,m = fixture(token_error=-80046)

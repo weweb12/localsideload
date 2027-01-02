@@ -217,3 +217,22 @@ The [independent iPASide issue 10](https://github.com/pwnapplehat/iPASide/issues
 Review of the [apple-auth developer-session exchange](https://github.com/apple-auth/apple-auth/blob/main/src/client/authentication.cpp) confirms that our request uses the same SRP-session key, account identifier, session challenge, IDMS token, developer-service scope and HMAC construction. Header profiles differ; that library's Xcode defaults and its synthetic device presets do not establish acceptance with truthful native Windows machine material. No independently verified compatible Windows-only remedy for this precise rejection was identified. Apple's [developer account overview](https://developer.apple.com/help/account/basics/about-your-developer-account/) documents Personal Team provisioning in Xcode.
 
 The code intentionally remains unchanged: do not claim a Mac/Xcode installation or borrow another machine's identity, guess alternative scopes, import browser credentials, switch to a remote auth service, or loop through real account sign-ins. The three focused offline regression tests for developer rejection, authenticated fragment/2FA sessions, and read-only developer methods passed. The native Windows login lab remains experimental and separate from the release UI. No additional real sign-in or workflow is needed for this documentation update. Free provisioning remains unverified; resume live developer-token testing only if there is a concrete compatible change to evaluate.
+
+## Experimental check for a developer grant in the completed account response
+
+The previous Windows run confirmed trusted-device verification and a refusal
+at the separate developer token exchange. The lab now checks the final
+successful sign-in response for an already issued com.apple.gs.xcode.auth
+grant before requesting one. Whether Apple includes this grant on Windows
+is unknown. No other service token is accepted. The account must remain
+the same across 2FA. The regular exchange still runs once if the grant is
+absent and stops on refusal. Encrypted developer replies can contain a
+dictionary fragment after authenticated decryption. Supplied nonzero expiry
+values are checked as Unix milliseconds.
+
+All 36 synthetic host tests passed on Linux. No live token was obtained in
+development. Reuse the existing local worker. If testing, run SignIn once
+and report only the grant-presence message and final status. Never share
+credentials or response bodies. A second -80046 with no included grant
+means neither path provided developer access for that attempt. Stop there.
+This is a read-only developer check and cannot issue profiles or install an IPA.

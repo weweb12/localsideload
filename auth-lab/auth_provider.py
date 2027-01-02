@@ -139,23 +139,23 @@ def parse_stage(data, stage):
         raise AuthError(f"{stage}.{exc}") from None
 
 
-def parse_session(data):
-    # Some GrandSlam SPD payloads are a bare XML dictionary, not a complete
+def parse_session(data, stage="SignInSession"):
+    # Some decrypted GrandSlam payloads are a bare XML dictionary, not a complete
     # plist. Accept exactly one bounded dict fragment; never salvage a partly
-    # parsed response. Called only after the server proof and decryption.
+    # parsed response. Called only after proof verification or authenticated decryption.
     require(type(data) is bytes and 0 < len(data) <= MAX_REPLY,
-            "SignInSession.InvalidPlistSize")
+            f"{stage}.InvalidPlistSize")
     if data.lstrip(b" \t\r\n").startswith(b"<dict>"):
         require(b"<!" not in data and b"<?" not in data,
-                "SignInSession.InvalidApplePlist")
+                f"{stage}.InvalidApplePlist")
         try:
             root = ET.fromstring(data)
-            require(root.tag == "dict", "SignInSession.InvalidApplePlist")
+            require(root.tag == "dict", f"{stage}.InvalidApplePlist")
         except ET.ParseError:
-            raise AuthError("SignInSession.InvalidApplePlist") from None
+            raise AuthError(f"{stage}.InvalidApplePlist") from None
         # The XML parser above ensures there is exactly one root element.
         data = b'<?xml version="1.0" encoding="UTF-8"?><plist version="1.0">' + data + b"</plist>"
-    return parse_stage(data, "SignInSession")
+    return parse_stage(data, stage)
 
 
 def plist(fields):
@@ -551,6 +551,19 @@ class Session:
         return len(team_ids), compatible
 
 
+def developer_grant(payload):
+    """Read only the requested service from an authenticated Apple response."""
+    tokens = dictionary(payload.get("t", {}))
+    if APP not in tokens:
+        return None
+    grant = dictionary(tokens[APP])
+    expiry = integer(grant.get("expiry", 0), 0, 2**63-1)
+    if expiry:
+        require(expiry > int(datetime.now(timezone.utc).timestamp() * 1000),
+                "DeveloperToken.Expired")
+    return opaque(grant.get("token"))
+
+
 class GrandSlam:
     def __init__(self, machine):
         self.machine = machine
@@ -587,6 +600,7 @@ class GrandSlam:
                 "\r" not in user, "AppleAccount")
         require(callable(password_supplier), "ApplePasswordSupplier")
         password = None
+        verified_account = None
         for attempt in range(2):
             srp = Srp()
             r, _ = self._post(self._init_fields(srp, user), "SignInInit")
@@ -608,7 +622,8 @@ class GrandSlam:
                                     "o": "complete", "u": user}, "SignInProof")
             spd = srp.decrypt(r.get("M2"), r.get("spd"))
             adsid = opaque(spd.get("adsid"))
-            idms = opaque(spd.get("GsIdmsToken"))
+            require(verified_account is None or hmac.compare_digest(verified_account, adsid),
+                    "VerificationAccountChanged")
             hsc = integer(status.get("hsc", 0), 0, 999)
             session_status = integer(spd.get("status-code", 0), 0, 999)
             action = status.get("au", "")
@@ -618,6 +633,7 @@ class GrandSlam:
             progress("Apple password proof verified.")
             if action == "trustedDeviceSecondaryAuth" or hsc == 409 or session_status == 409:
                 require(attempt == 0, "RepeatedVerificationRequired")
+                idms = opaque(spd.get("GsIdmsToken"))
                 identity = b64(f"{adsid}:{idms}".encode("utf-8"))
                 # Completion may already have pushed a code. Ask for an existing
                 # code first; trigger at most once, only on explicit user request
@@ -646,9 +662,18 @@ class GrandSlam:
                     require(integer(verified["ec"], -(2**31), 2**31-1) == ec,
                             "TwoFactorVerify.ConflictingStatus")
                 require(ec == 0, f"TwoFactorVerify.ec={ec}")
+                verified_account = adsid
                 progress("Trusted-device verification accepted.")
                 continue
             password = None  # no longer needed, not a guarantee of memory zeroization
+            # Only the final successful account response can supply a grant.
+            # Never try an alternate scope or fall back after an Apple refusal.
+            token = developer_grant(spd)
+            if token is not None:
+                progress("Apple included a developer token at sign-in. Checking access.")
+                return Session(self.machine, adsid, token)
+            progress("No developer token included at sign-in. Requesting it once from Apple.")
+            idms = opaque(spd.get("GsIdmsToken"))
             key = blob(spd.get("sk"), 32)
             require(len(key) == 32, "DeveloperSessionKey")
             challenge = blob(spd.get("c"))
@@ -661,9 +686,10 @@ class GrandSlam:
                 clear = AESGCM(key).decrypt(encrypted[3:19], encrypted[19:], b"XYZ")
             except Exception:
                 raise AuthError("DeveloperTokenAuthentication") from None
-            t = dictionary(dictionary(parse_stage(clear, "DeveloperToken").get("t")).get(APP))
+            token = developer_grant(parse_session(clear, "DeveloperToken"))
+            require(token is not None, "DeveloperToken.MissingScope")
             progress("Apple developer-service token decrypted and authenticated.")
-            return Session(self.machine, adsid, opaque(t.get("token")))
+            return Session(self.machine, adsid, token)
         raise AuthError("AccountAuthorizationIncomplete")
 
 
@@ -737,6 +763,9 @@ def main():
             print("No profiles, certificates, devices, app registrations or installations changed.")
             return 0
     except (AuthError, KeyboardInterrupt, EOFError) as exc:
+        if isinstance(exc, AuthError) and str(exc) == "DeveloperToken.ec=-80046":
+            print("Apple declined the developer token after account sign-in. "
+                  "No team lookup or signing attempted. Do not repeat sign-in.", file=sys.stderr)
         # Only our fixed errors contain no raw Apple response, paths or credentials.
         print(f"Stopped: {exc if isinstance(exc, AuthError) else 'Canceled'}.", file=sys.stderr)
         return 1
