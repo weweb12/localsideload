@@ -570,3 +570,88 @@ The existing 53 authentication tests also passed. The extended comparison
 needs the real files on the owner's PC. No changes to the existing
 authentication worker, keys, profiles, or installer were made. Free
 provisioning is not fixed. No workflow or paid service is required.
+
+## January 2, 2027 — separate native AuthKitWin loader stage
+
+The owner's comparison reported **different** executable sections, mapped
+section fingerprints and export tables for both Apple Devices CoreADI DLLs
+versus iTunes. This rules out a certificate-only difference, but does not
+establish an ABI or a developer-token interface. The previously tested iTunes
+worker remains unchanged.
+
+New `authkitwin_provider.py` and `Run-AuthKitWin.ps1` form a separate native
+compatibility host, not an implementation of Apple Account sign-in or free
+provisioning. The only permitted version is the owner's observed Apple Devices
+1.1795.14600.0 x64 Store package with publisher nzyj5cx40ttqa and exact
+AuthKitWin.dll SHA-256
+`f2bfdb87d7f2b4e132b9ddd53c6e23249036c1f680eff031deee2cd6916c4ddb`.
+Unknown versions fail closed. The launcher checks Appx registration; the child
+validates the actual resolved file handle, hash, architecture and executable
+account-validation export. A separate 64-bit Python process uses the native
+Windows loader (not Unicorn), with restricted dependency lookup (DLL directory
+and System32), verifies the actual module path, and resolves the previously
+observed decorated account-validation symbol without casting it or calling it.
+No arbitrary ordinal, function address, credential, session token, or private
+Apple API input is accepted. The child is given a 30-second timeout; its result
+is reduced to a fixed status and optional numeric Win32 error. No retry occurs.
+
+**Important safety boundary:** normal LoadLibraryExW loads dependencies and
+executes DLL initialization; FreeLibrary may execute detach code. Unlike the
+previous static inventory this executes installed Apple code on Windows.
+No account data is requested or intentionally read by our host, but Apple's
+internal initialization/detach behavior is not verified. A separate process
+is not a security sandbox. Run only while physically disconnected from every
+external network (Wi-Fi, Ethernet, VPN, tethering), and stay disconnected until
+the child exits. The local IP Helper adapter-state check stops on connected,
+dormant or unknown non-loopback interfaces before load and rechecks afterward.
+It does not provide network isolation, cannot prevent a network transition
+during the load, and may conservatively refuse to run on virtual adapters.
+Do not override the guard or change permissions; do not disable adapters
+managed by someone else. The host intentionally makes no network connection,
+changes no network configuration, installs nothing, and contains no signing,
+account mutation, enrollment, payment or third-party service code.
+
+Developer test (fetch files first, disconnect afterward; no admin or rebuild):
+```powershell
+cd "$env:USERPROFILE\localsideload-auth-build"
+git fetch origin personal-team-research
+git restore --source=origin/personal-team-research --worktree -- auth-lab/authkitwin_provider.py auth-lab/test_authkitwin_provider.py auth-lab/Run-AuthKitWin.ps1
+cd auth-lab
+python -B -m unittest -v test_authkitwin_provider
+# Disconnect all external network links before running the native load.
+.\Run-AuthKitWin.ps1
+```
+Type OFFLINE only after disconnecting. Report only the native status and any
+numeric Windows error; reconnect after the command completes. Do not retry
+after an error. Success means native module load and symbol resolution only,
+not even account-validation success. No login or install is part of this
+stage. If Windows refuses loading, do not copy package files or alter ACLs.
+
+Research: public documentation describes the supported free Personal Team
+workflow in Xcode (https://developer.apple.com/help/account/basics/about-your-developer-account/).
+No published contract has been identified for invoking the private
+AuthKitWin account-validation callback and obtaining a Personal Team developer
+session from it. The exported symbol alone does not describe the required
+dictionaries, callback lifetime, package context, account grant, or developer
+authorization. The open apple-auth issue 2 reproduces the exact live -80046
+failure; its maintainer suspects Windows ADI identities are not granted the
+Xcode scope, not a confirmed Apple policy. The SideStore -80045/-80046 YouTube
+tutorial (https://www.youtube.com/watch?v=FpMijjTFHxE; Oct 26, 2026) describes
+switching to remote anisette servers. The Nov 12 Sideloadly tutorial
+(https://www.youtube.com/watch?v=EY-nPA-0qxs) and Dec 7 tutorial
+(https://www.youtube.com/watch?v=S2fKI1TG8hs) describe installing IPAs, but their
+indexed descriptions do not establish local-only authentication details or
+a reproducible developer-token solution. No remote service was adopted.
+
+Loader API documentation:
+https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-loadlibraryexw
+and https://learn.microsoft.com/en-us/windows/desktop/api/iphlpapi/nf-iphlpapi-getadaptersaddresses.
+
+Validation: 15 new synthetic loader-gate tests, 17 static inventory tests,
+53 existing authentication tests, all 85 passed on Linux using the verified
+existing root fixture. The Windows-specific calls are mocked; no live Apple
+library, Windows runtime, actual account, machine provisioning, developer
+token request or OTA/USB install was tested in this environment. No workflow,
+dependency download, third-party authentication, or paid services required.
+Normal LocalSideload UI, existing worker and release gate stay unchanged.
+Free provisioning is still not implemented or verified through AuthKitWin.
