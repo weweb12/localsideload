@@ -10,8 +10,9 @@ import argparse
 from dataclasses import dataclass
 import hashlib
 import mmap
+import ntpath
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import stat
 import struct
@@ -142,6 +143,112 @@ def scan(root: Path) -> tuple[list[Binary], bool]:
     return sorted(rows, key=lambda item: (item.name, item.architecture, item.sha256)), partial
 
 
+
+# Paths previously observed in the official Store packages. Direct reads avoid
+# walking WindowsApps' protected ancestors; never enumerate account directories.
+KNOWN_SUBDIRS = (
+    (),
+    ("VFS", "ProgramFilesCommonX86", "Apple", "Apple Application Support"),
+    ("VFS", "ProgramFilesCommonX64", "Apple", "Apple Application Support"),
+)
+
+
+@dataclass
+class DirectStats:
+    attempted: int = 0
+    missing: int = 0
+    denied: int = 0
+    unverified: int = 0
+    invalid: int = 0
+    limited: bool = False
+
+
+def _canonical_local_windows_path(path: str) -> str | None:
+    # Only absolute drive paths. Never accept UNC, devices, alternate streams,
+    # relative traversals, or a non-DOS volume path.
+    if path.startswith("\\\\?\\"):
+        path = path[4:]
+    p = PureWindowsPath(path)
+    if not re.fullmatch(r"[A-Za-z]:", p.drive) or not p.is_absolute():
+        return None
+    if any(part in (".", "..") or ":" in part for part in p.parts[1:]):
+        return None
+    return ntpath.normcase(ntpath.normpath(str(p)))
+
+
+def _expected_package_root(root: str, name: str, version: str) -> bool:
+    if _canonical_local_windows_path(root) is None:
+        return False
+    # Appx registration provides the installation root. Require the matching
+    # exact package full name and official publisher; no arbitrary path search.
+    expected = f"{name}_{version}_x64__nzyj5cx40ttqa"
+    return PureWindowsPath(root).name.casefold() == expected.casefold()
+
+
+def _opened_windows_path_matches(stream, expected: Path) -> bool:
+    """Check the actual read-only file handle before inspecting any bytes."""
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+
+    # FILE_NAME_NORMALIZED | VOLUME_NAME_DOS. Do NOT use FILE_NAME_OPENED:
+    # the opened name alone would not prove reparse resolution.
+    fn = ctypes.WinDLL("kernel32", use_last_error=True).GetFinalPathNameByHandleW
+    fn.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
+    fn.restype = wintypes.DWORD
+    handle = msvcrt.get_osfhandle(stream.fileno())
+    buffer = ctypes.create_unicode_buffer(32768)
+    n = fn(handle, buffer, len(buffer), 0)
+    if n == 0 or n >= len(buffer):
+        return False
+    real = _canonical_local_windows_path(buffer.value)
+    wanted = _canonical_local_windows_path(str(expected))
+    return real is not None and wanted is not None and real == wanted
+
+
+def scan_known_paths(root: Path) -> tuple[list[Binary], DirectStats]:
+    """Open only fixed paths. Verify resolved handle before reading/mapping.
+
+    The Windows package directories can allow file access while preventing
+    enumeration or ancestor metadata queries. If verification fails, reject
+    rather than traversing junctions, granting access or reading unknown paths.
+    """
+    rows: list[Binary] = []
+    stats = DirectStats()
+    total = 0
+    for subdir in KNOWN_SUBDIRS:
+        for name in sorted(TARGETS):
+            if stats.attempted >= MAX_FILES or total >= MAX_TOTAL:
+                stats.limited = True
+                return rows, stats
+            path = root.joinpath(*subdir, name)
+            stats.attempted += 1
+            try:
+                with open(path, "rb") as stream:
+                    # Opening is not reading. Validate the actual resolved path
+                    # even where lstat of parent directories is unavailable.
+                    if not _opened_windows_path_matches(stream, path):
+                        stats.unverified += 1
+                        continue
+                    st = os.fstat(stream.fileno())
+                    if not stat.S_ISREG(st.st_mode) or not 64 <= st.st_size <= MAX_SIZE:
+                        stats.invalid += 1
+                        continue
+                    if total + st.st_size > MAX_TOTAL:
+                        stats.limited = True
+                        return rows, stats
+                    total += st.st_size
+                    with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as view:
+                        rows.append(inspect_buffer(name, view))
+            except FileNotFoundError:
+                stats.missing += 1
+            except PermissionError:
+                stats.denied += 1
+            except (OSError, ValueError, struct.error, OverflowError):
+                stats.invalid += 1
+    return rows, stats
+
+
 def summarize(rows: list[Binary], partial: bool) -> list[str]:
     # Check within the same package and architecture, never merge mismatched DLLs.
     x64 = [r for r in rows if r.architecture == "x64"]
@@ -152,12 +259,13 @@ def summarize(rows: list[Binary], partial: bool) -> list[str]:
     authkit = any(r.name in ("authkitwin.dll", "authkit.dll") and "account-validation" in r.markers for r in x64)
     # Even a positive result isn't a developer-token API. Marker presence alone
     # cannot prove an export, method ABI, supported scope, or server acceptance.
+    missing = "UNKNOWN (no x64 binaries inspected)" if not x64 and partial else "not observed"
     return [
         f"Inventory complete: {'no' if partial else 'yes (selected files only)'}",
-        f"Native AuthKit account-validation marker: {'present' if authkit else 'not observed'}",
-        f"Historical AOSKit OTP interface markers + runtime: {'present' if aos and runtime else 'not observed'}",
-        f"Developer-service marker in x64 package file: {'present' if 'developer-service' in markers else 'not observed'}",
-        f"Developer-exchange marker in x64 package file: {'present' if 'developer-exchange' in markers else 'not observed'}",
+        f"Native AuthKit account-validation marker: {'present' if authkit else missing}",
+        f"Historical AOSKit OTP interface markers + runtime: {'present' if aos and runtime else missing}",
+        f"Developer-service marker in x64 package file: {'present' if 'developer-service' in markers else missing}",
+        f"Developer-exchange marker in x64 package file: {'present' if 'developer-exchange' in markers else missing}",
         "Developer authorization: NOT VERIFIED (no API called).",
     ]
 
@@ -178,13 +286,27 @@ def main(argv=None) -> int:
     print("LocalSideload | Native provider capability probe (offline)")
     for name, version, root in args.package:
         print(f"Package: {name} {version}")
-        rows, partial = scan(Path(root))
+        if os.name == "nt":
+            if not _expected_package_root(root, name, version):
+                print("  Unexpected package root identity; skipped, no files read.")
+                continue
+            rows, stats = scan_known_paths(Path(root))
+            partial = True  # fixed path list, not a recursive inventory
+            print(f"  Direct known paths attempted: {stats.attempted}; binaries inspected: {len(rows)}")
+            print(f"  Not found: {stats.missing}; access denied: {stats.denied}; path unverified: {stats.unverified}; invalid/unreadable: {stats.invalid}")
+            if stats.limited:
+                print("  Scan limit reached.")
+            if not rows:
+                print("  No binaries inspected; capability is UNKNOWN, not absent.")
+        else:
+            rows, partial = scan(Path(root))
+            print(f"  Binaries inspected: {len(rows)}")
         for row in rows:
             print(f"  {row.name} {row.architecture} sha256={row.sha256} markers={','.join(row.markers) or 'none'}")
         for item in summarize(rows, partial):
             print("  " + item)
     print("No account, OTP values, session tokens, device identifiers, user paths or signing material read or reported.")
-    print("No DLL loaded, no network, no package modifications. A marker is not an API contract.")
+    print("No Apple DLL loaded or called, no network, no package modifications. A marker is not an API contract.")
     return 0
 
 

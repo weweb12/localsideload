@@ -491,3 +491,29 @@ create_connection blocked. Python syntax checks passed. Windows PowerShell and
 the real installed Apple binaries were not available to the development host,
 so the actual Windows launcher/package inventory must still be tested by the
 owner. This does not establish live developer authorization or IPA installation.
+
+#### Windows direct-path inventory correction (2027-01-02)
+
+The first user run discovered both official package versions but returned zero
+binary rows and incomplete inventories. This cannot prove interface absence;
+the earlier PowerShell inventory had seen package files. A likely cause is
+WindowsApps directory or ancestor access/metadata checks, but the first probe
+did not distinguish the failure reasons.
+
+The corrected Windows path opens only fixed, allowlisted binary filenames at
+the registered package root and the two known VFS Apple Application Support
+directories. It requires a matching Apple package full name, version, x64 and
+publisher in the root basename. It verifies the normalized DOS path of each
+opened read-only handle with GetFinalPathNameByHandleW before mapping/reading
+any bytes and rejects an unverified or different resolved path. No recursive
+directory enumeration, no permissions/ownership changes, no Apple DLL
+execution, no network, no login, no credential store access. It reports
+attempted/inspected/missing/denied/unverified/invalid counts. A zero-row result
+is explicitly UNKNOWN. Fixed path probing is necessarily an incomplete
+inventory; a missing marker is not evidence of an unavailable interface.
+
+13/13 synthetic probe tests passed, again with network connection and DNS
+functions blocked; Python syntax checks passed. The Windows handle check was
+not run on the development host; the owner must run the corrected probe locally
+to determine whether direct access works. No change was made to the actual
+authentication provider; developer-token issuance remains unresolved.

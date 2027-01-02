@@ -104,5 +104,50 @@ class ProbeTests(unittest.TestCase):
             self.assertEqual(probe.main(["--package", "AppleInc.iTunes", "1.2.3.4", "/tmp", "--package", "AppleInc.iTunes", "1.2.3.4", "/tmp"]), 2)
 
 
+    def test_actual_appx_root_and_canonical_windows_handle_path(self):
+        root = r"C:\Program Files\WindowsApps\AppleInc.AppleDevices_1.1795.14600.0_x64__nzyj5cx40ttqa"
+        self.assertTrue(probe._expected_package_root(root, "AppleInc.AppleDevices", "1.1795.14600.0"))
+        self.assertFalse(probe._expected_package_root(root, "AppleInc.AppleDevices", "1.0.0.0"))
+        self.assertFalse(probe._expected_package_root(root.replace("nzyj5cx40ttqa", "other"), "AppleInc.AppleDevices", "1.1795.14600.0"))
+        filename = root + r"\AuthKitWin.dll"
+        self.assertEqual(probe._canonical_local_windows_path(filename),
+                         probe._canonical_local_windows_path("\\\\?\\" + filename.lower()))
+        for invalid in (r"\\server\share\AuthKitWin.dll", r"C:relative.dll",
+                        r"C:\x\..\y.dll", r"C:\x\y.dll:stream", r"\\?\GLOBALROOT\Device\file"):
+            self.assertIsNone(probe._canonical_local_windows_path(invalid), invalid)
+
+    def test_direct_read_bypasses_directory_listing_not_handle_check(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "authkitwin.dll").write_bytes(fixture("AKValidateAppleIDCredentials"))
+            with patch.object(probe, "_opened_windows_path_matches", return_value=True) as verify, \
+                 patch.object(probe.os, "scandir", side_effect=AssertionError("must not enumerate")):
+                rows, stats = probe.scan_known_paths(root)
+            self.assertEqual([r.name for r in rows], ["authkitwin.dll"])
+            self.assertEqual(stats.attempted, len(probe.KNOWN_SUBDIRS)*len(probe.TARGETS))
+            self.assertEqual(stats.missing, stats.attempted - 1)
+            self.assertEqual(verify.call_count, 1)
+
+    def test_direct_reject_unverified_before_mapping(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "authkitwin.dll").write_bytes(fixture("AKValidateAppleIDCredentials"))
+            with patch.object(probe, "_opened_windows_path_matches", return_value=False), \
+                 patch.object(probe.mmap, "mmap", side_effect=AssertionError("must not read")):
+                rows, stats = probe.scan_known_paths(root)
+            self.assertFalse(rows)
+            self.assertEqual(stats.unverified, 1)
+
+    def test_direct_access_denial_reported_without_paths(self):
+        with patch("builtins.open", side_effect=PermissionError("secret path")), \
+             patch.object(probe, "_opened_windows_path_matches", side_effect=AssertionError("no handle")):
+            rows, stats = probe.scan_known_paths(Path("/fixture"))
+        self.assertEqual(rows, [])
+        self.assertEqual(stats.denied, stats.attempted)
+        self.assertIn("Native AuthKit account-validation marker: UNKNOWN (no x64 binaries inspected)",
+                      probe.summarize(rows, True))
+
+
+
 if __name__ == "__main__":
     unittest.main()
