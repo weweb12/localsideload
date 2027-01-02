@@ -204,3 +204,16 @@ Reuse the already verified worker and run SignIn once with the updated Python
 source. Use a new code from that attempt, not the code from a stopped session.
 Actual sign-in, verification, free provisioning, IPA signing and installation
 remain unverified. If the run stops, share only the sanitized stage code.
+
+
+## January 2, 2027 — live SRP and trusted-device 2FA accepted; developer authorization refused
+
+At commit 06919a1ca19f5c1177cb6474d254f48f0aee5561, the user's real Windows test completed native machine provisioning, account-init, password proof with server M2 verification, trusted-device code validation and a second authenticated SRP exchange. The next request, the `apptokens` exchange for the developer-service scope, returned `DeveloperToken.ec=-80046`. This validates the earlier session parsing/2FA correction on the user's PC. No account address, password, security code, raw response or token is recorded here.
+
+The user has authenticated the Apple Account successfully. Authorization for Developer Services is a separate, still blocked stage. The lab stopped rather than retrying or requesting a different service token. It did not reach listTeams, listAppIds, profile/certificate/device registration, app signing or installation.
+
+The [independent iPASide issue 10](https://github.com/pwnapplehat/iPASide/issues/10) reports the same post-2FA application-token rejection and a change to Mac-based authentication material. [xtool issue 378](https://github.com/xtool-org/xtool/issues/378) also describes the rejection. [AltServer release notes](https://github.com/altstoreio/FAQ/blob/main/release-notes/altserver.md) document fixes, but are not proof of an Apple-only, Windows-only native provisioning path. These are reports from other client configurations, not a definitive determination of the rule applied to this Windows request.
+
+Review of the [apple-auth developer-session exchange](https://github.com/apple-auth/apple-auth/blob/main/src/client/authentication.cpp) confirms that our request uses the same SRP-session key, account identifier, session challenge, IDMS token, developer-service scope and HMAC construction. Header profiles differ; that library's Xcode defaults and its synthetic device presets do not establish acceptance with truthful native Windows machine material. No independently verified compatible Windows-only remedy for this precise rejection was identified. Apple's [developer account overview](https://developer.apple.com/help/account/basics/about-your-developer-account/) documents Personal Team provisioning in Xcode.
+
+The code intentionally remains unchanged: do not claim a Mac/Xcode installation or borrow another machine's identity, guess alternative scopes, import browser credentials, switch to a remote auth service, or loop through real account sign-ins. The three focused offline regression tests for developer rejection, authenticated fragment/2FA sessions, and read-only developer methods passed. The native Windows login lab remains experimental and separate from the release UI. No additional real sign-in or workflow is needed for this documentation update. Free provisioning remains unverified; resume live developer-token testing only if there is a concrete compatible change to evaluate.
