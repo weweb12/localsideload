@@ -53,11 +53,18 @@ def unpadint(value):
     return value.to_bytes((value.bit_length()+7)//8 or 1, "big")
 
 
-def encrypt_spd(session, fields):
+def encrypt_spd(session, fields, fmt="xml"):
     key = hmac.new(session, b"extra data key:", hashlib.sha256).digest()
     iv = hmac.new(session, b"extra data iv:", hashlib.sha256).digest()[:16]
     padder = PKCS7(128).padder()
-    clear = plistlib.dumps(fields)
+    if fmt == "binary":
+        clear = plistlib.dumps(fields, fmt=plistlib.FMT_BINARY)
+    else:
+        clear = plistlib.dumps(fields)
+        if fmt == "fragment":
+            clear = b" \n" + clear[clear.index(b"<dict>"):clear.rindex(b"</dict>")+7] + b"\n"
+        elif fmt == "malformed":
+            clear = b"<dict><key>adsid</key>"
     data = padder.update(clear)+padder.finalize()
     enc = Cipher(algorithms.AES(key), modes.CBC(iv)).encryptor()
     return enc.update(data)+enc.finalize()
@@ -89,13 +96,16 @@ class FakeApple:
     def __init__(self, *, tfa=False, explicit=True, protocol="s2k", bad_proof=False,
                  token_error=0, tamper_token=False, quota=10, invalid_bag=False,
                  wrong_code=False, repeated_tfa=False, init_error=0,
-                 invalid_challenge=False, preflight_ec=None):
+                 invalid_challenge=False, preflight_ec=None, spd_format="xml",
+                 tfa_status="outer", verify_nested=False, conflicting_status=False):
         self.tfa, self.explicit, self.protocol = tfa, explicit, protocol
         self.bad_proof, self.token_error, self.tamper_token = bad_proof, token_error, tamper_token
         self.quota, self.invalid_bag, self.wrong_code = quota, invalid_bag, wrong_code
         self.repeated_tfa = repeated_tfa
         self.init_error, self.invalid_challenge = init_error, invalid_challenge
         self.preflight_ec = preflight_ec
+        self.spd_format, self.tfa_status = spd_format, tfa_status
+        self.verify_nested, self.conflicting_status = verify_nested, conflicting_status
         self.verified = False
         self.paths = []
         self.seen_otp = set()
@@ -140,7 +150,10 @@ class FakeApple:
             assert headers["security-code"] == "123456"
             assert headers["X-Apple-Identity-Token"] == a.b64(f"{ADS}:{IDMS}".encode())
             self.verified = not self.wrong_code
-            return {"ec": 0 if self.verified else -21669}
+            ec = 0 if self.verified else -21669
+            if self.conflicting_status:
+                return {"ec": -1, "Status": {"ec": ec}}
+            return {"Status": {"ec": ec}} if self.verify_nested else {"ec": ec}
         if developer:
             assert headers["X-Apple-Client-App-Name"] == "LocalSideload"
             assert "X-Apple-I-SRL-NO" not in headers
@@ -205,13 +218,21 @@ class FakeApple:
         if op == "complete":
             assert hmac.compare_digest(request["M1"], self.M1)
             status = {"ec": 0, "hsc": 200}
+            session = {"adsid": ADS, "GsIdmsToken": IDMS, "sk": KEY, "c": CHALLENGE}
             if self.tfa and (not self.verified or self.repeated_tfa):
-                status["hsc"] = 409
-                if self.explicit: status["au"] = "trustedDeviceSecondaryAuth"
+                if self.tfa_status == "outer":
+                    status["hsc"] = 409
+                elif self.tfa_status == "session":
+                    session["status-code"] = 409
+                elif self.tfa_status == "sms":
+                    status["au"] = "secondaryAuth"
+                elif self.tfa_status == "rejected":
+                    session["status-code"] = 403
+                if self.explicit and self.tfa_status not in ("sms", "rejected"):
+                    status["au"] = "trustedDeviceSecondaryAuth"
             return {"Response": {"Status": status,
                 "M2": b"x"*32 if self.bad_proof else hash_parts(self.Araw,self.M1,self.K),
-                "spd": encrypt_spd(self.K, {"adsid": ADS, "GsIdmsToken": IDMS,
-                                            "sk": KEY, "c": CHALLENGE})}}
+                "spd": encrypt_spd(self.K, session, self.spd_format)}}
         assert op == "apptokens"
         assert request["checksum"] == hmac.digest(KEY, b"apptokens"+ADS.encode()+a.APP.encode(), "sha256")
         assert request["t"] == IDMS and request["app"] == [a.APP]
@@ -248,8 +269,84 @@ class ProtocolTests(unittest.TestCase):
                 s = a.GrandSlam(m).login(USER,lambda: PASSWORD,lambda: "123456")
                 self.assertTrue(t.verified)
                 self.assertEqual(t.paths.count("SignInInit"),2)
-                self.assertEqual(t.paths.count("TwoFactorRequest"),int(explicit))
+                self.assertEqual(t.paths.count("TwoFactorRequest"),0)
                 self.assertEqual(s.check_teams(),(1,1))
+
+    def test_authenticated_fragment_and_binary_sessions(self):
+        for fmt in ("fragment", "binary"):
+            for tfa_status, explicit in (("outer", False), ("session", False), ("action", True)):
+                with self.subTest(fmt=fmt, tfa_status=tfa_status, explicit=explicit):
+                    t,w,m = fixture(tfa=True, explicit=explicit, spd_format=fmt,
+                                    tfa_status=tfa_status, verify_nested=True)
+                    prompts = []
+                    def enter():
+                        prompts.append(t.paths[-1])
+                        return "123456"
+                    s = a.GrandSlam(m).login(USER, lambda: PASSWORD, enter)
+                    self.assertEqual(prompts, ["SignInProof"])
+                    self.assertEqual(t.paths.count("TwoFactorRequest"), 0)
+                    self.assertEqual(t.paths.count("TwoFactorVerify"), 1)
+                    self.assertEqual(s.check_teams(), (1,1))
+
+    def test_dict_fragment_validation_and_stage(self):
+        fields = {"adsid": ADS, "GsIdmsToken": IDMS}
+        fragment = b"<dict><key>adsid</key><string>123456789</string><key>GsIdmsToken</key><string>fake-idms-token</string></dict>"
+        self.assertEqual(a.parse_session(fragment), fields)
+        for bad in (b"<dict><key>adsid</key></dict>",
+                    fragment + b"<dict/>",
+                    b"<dict><!DOCTYPE dict><key>adsid</key><string>test</string></dict>",
+                    b"<dict><key>adsid</key><string>first</string><key>adsid</key><string>second</string></dict>"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(a.AuthError, "SignInSession"):
+                a.parse_session(bad)
+        t,w,m = fixture(tfa=True, spd_format="malformed")
+        with self.assertRaisesRegex(a.AuthError, "SignInSession.InvalidApplePlist"):
+            a.GrandSlam(m).login(USER, lambda: PASSWORD, lambda: self.fail("unexpected prompt"))
+        self.assertNotIn("TwoFactorVerify",t.paths)
+
+    def test_explicit_request_only_once_if_needed(self):
+        for answers, accepted in ((["REQUEST", "123456"], True),
+                                  (["REQUEST", "REQUEST"], False)):
+            with self.subTest(accepted=accepted):
+                t,w,m = fixture(tfa=True, explicit=True)
+                values = iter(answers)
+                if accepted:
+                    a.GrandSlam(m).login(USER, lambda: PASSWORD, lambda: next(values))
+                else:
+                    with self.assertRaisesRegex(a.AuthError,"VerificationCodeFormat"):
+                        a.GrandSlam(m).login(USER, lambda: PASSWORD, lambda: next(values))
+                self.assertEqual(t.paths.count("TwoFactorRequest"),1)
+                self.assertEqual(t.paths.count("TwoFactorVerify"),int(accepted))
+        t,w,m = fixture(tfa=True, explicit=False)
+        with self.assertRaisesRegex(a.AuthError,"VerificationAlreadyRequested"):
+            a.GrandSlam(m).login(USER,lambda: PASSWORD,lambda: "REQUEST")
+        self.assertNotIn("TwoFactorRequest",t.paths)
+
+    def test_verification_rejects_conflicting_sms_unknown_and_bad_proof(self):
+        for opts, error in (({"conflicting_status": True}, "TwoFactorVerify.ConflictingStatus"),
+                            ({"tfa_status": "sms"}, "UnsupportedVerification"),
+                            ({"tfa_status": "rejected"}, "UnsupportedAppleNextStep"),
+                            ({"bad_proof": True}, "SrpServerProof")):
+            with self.subTest(opts=opts):
+                t,w,m = fixture(tfa=True, spd_format="fragment", **opts)
+                with self.assertRaisesRegex(a.AuthError,error):
+                    a.GrandSlam(m).login(USER,lambda: PASSWORD,lambda: "123456" if "conflicting_status" in opts else self.fail("unexpected code"))
+                self.assertNotIn("DeveloperToken",t.paths)
+                self.assertEqual(t.paths.count("SignInInit"),1)
+
+    def test_response_parse_stage_no_body_leak(self):
+        class Response:
+            status=200
+            def read(self,n): return b"not-a-plist-sensitive-fixture"
+        class Connection:
+            def __init__(self,*args,**kw): pass
+            def request(self,*args,**kw): pass
+            def getresponse(self): return Response()
+            def close(self): pass
+        root = Path(__file__).resolve().parents[1]/"engine/sideloader/resources/AppleIncRootCertificate.cer"
+        t = a.DirectApple(root)
+        with patch.object(a.http.client,"HTTPSConnection",Connection):
+            with self.assertRaisesRegex(a.AuthError,"^SignInProof.InvalidApplePlist$"):
+                t.call(a.LOOKUP,{},stage="SignInProof")
 
     def test_init_20970_stops_before_password_no_retry(self):
         t,w,m = fixture(init_error=-20970)

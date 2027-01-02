@@ -28,6 +28,7 @@ from datetime import datetime, timezone
 from urllib.parse import urlsplit
 import uuid
 import warnings
+import xml.etree.ElementTree as ET
 
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -131,6 +132,32 @@ def parse(data):
         raise AuthError("InvalidApplePlist") from None
 
 
+def parse_stage(data, stage):
+    try:
+        return parse(data)
+    except AuthError as exc:
+        raise AuthError(f"{stage}.{exc}") from None
+
+
+def parse_session(data):
+    # Some GrandSlam SPD payloads are a bare XML dictionary, not a complete
+    # plist. Accept exactly one bounded dict fragment; never salvage a partly
+    # parsed response. Called only after the server proof and decryption.
+    require(type(data) is bytes and 0 < len(data) <= MAX_REPLY,
+            "SignInSession.InvalidPlistSize")
+    if data.lstrip(b" \t\r\n").startswith(b"<dict>"):
+        require(b"<!" not in data and b"<?" not in data,
+                "SignInSession.InvalidApplePlist")
+        try:
+            root = ET.fromstring(data)
+            require(root.tag == "dict", "SignInSession.InvalidApplePlist")
+        except ET.ParseError:
+            raise AuthError("SignInSession.InvalidApplePlist") from None
+        # The XML parser above ensures there is exactly one root element.
+        data = b'<?xml version="1.0" encoding="UTF-8"?><plist version="1.0">' + data + b"</plist>"
+    return parse_stage(data, "SignInSession")
+
+
 def plist(fields):
     return plistlib.dumps(fields, fmt=plistlib.FMT_XML, sort_keys=False)
 
@@ -184,7 +211,7 @@ class DirectApple:
             require(result.status == 200, f"{stage}.HTTP{result.status}")
             content = result.read(MAX_REPLY+1)
             require(len(content) <= MAX_REPLY, f"{stage}.ResponseSize")
-            return parse(content) if expect_plist else None
+            return parse_stage(content, stage) if expect_plist else None
         except AuthError:
             raise
         except (OSError, http.client.HTTPException, ValueError):
@@ -476,7 +503,7 @@ class Srp:
             clear = unpad.update(data)+unpad.finalize()
         except ValueError:
             raise AuthError("EncryptedSession") from None
-        return parse(clear)
+        return parse_session(clear)
 
 
 class Session:
@@ -583,30 +610,44 @@ class GrandSlam:
             adsid = opaque(spd.get("adsid"))
             idms = opaque(spd.get("GsIdmsToken"))
             hsc = integer(status.get("hsc", 0), 0, 999)
+            session_status = integer(spd.get("status-code", 0), 0, 999)
+            action = status.get("au", "")
+            require(action in ("", "trustedDeviceSecondaryAuth"), "UnsupportedVerification")
+            require(hsc in (0, 200, 409) and session_status in (0, 200, 409),
+                    "UnsupportedAppleNextStep")
             progress("Apple password proof verified.")
-            if hsc == 409:
+            if action == "trustedDeviceSecondaryAuth" or hsc == 409 or session_status == 409:
                 require(attempt == 0, "RepeatedVerificationRequired")
-                action = status.get("au", "trustedDeviceSecondaryAuth")
-                require(action == "trustedDeviceSecondaryAuth", "UnsupportedVerification")
                 identity = b64(f"{adsid}:{idms}".encode("utf-8"))
-                # Newer servers sometimes send the code automatically. Never
-                # resend if the server omitted the explicit action field.
-                if "au" in status:
+                # Completion may already have pushed a code. Ask for an existing
+                # code first; trigger at most once, only on explicit user request
+                # and an explicit trusted-device action from Apple.
+                progress("Apple requires trusted-device verification. Check your iPhone.")
+                if action == "trustedDeviceSecondaryAuth":
+                    progress("If no code arrived, enter REQUEST to ask Apple once.")
+                value = code()
+                if value == "REQUEST":
+                    require(action == "trustedDeviceSecondaryAuth", "VerificationAlreadyRequested")
                     self.machine.transport.call(self.machine.get_url("trustedDeviceSecondaryAuth"),
                         self.machine.account_headers() |
-                        {"X-Apple-Identity-Token": identity, "X-Apple-App-Info": APP},
+                        {"X-Apple-Identity-Token": identity, "X-Apple-App-Info": APP,
+                         "Accept": "text/x-xml-plist"},
                         stage="TwoFactorRequest", expect_plist=False)
-                value = code()
+                    value = code()
                 require(type(value) is str and re.fullmatch(r"[0-9]{6}", value), "VerificationCodeFormat")
                 verified = self.machine.transport.call(self.machine.get_url("validateCode"),
                     self.machine.account_headers() |
                     {"X-Apple-Identity-Token": identity,
-                     "X-Apple-App-Info": APP, "security-code": value}, stage="TwoFactorVerify")
-                ec = integer(verified.get("ec"), -(2**31), 2**31-1)
+                     "X-Apple-App-Info": APP, "Accept": "text/x-xml-plist",
+                     "security-code": value}, stage="TwoFactorVerify")
+                result = dictionary(verified.get("Status")) if "Status" in verified else verified
+                ec = integer(result.get("ec"), -(2**31), 2**31-1)
+                if result is not verified and "ec" in verified:
+                    require(integer(verified["ec"], -(2**31), 2**31-1) == ec,
+                            "TwoFactorVerify.ConflictingStatus")
                 require(ec == 0, f"TwoFactorVerify.ec={ec}")
                 progress("Trusted-device verification accepted.")
                 continue
-            require(hsc in (0, 200), "UnsupportedAppleNextStep")
             password = None  # no longer needed, not a guarantee of memory zeroization
             key = blob(spd.get("sk"), 32)
             require(len(key) == 32, "DeveloperSessionKey")
@@ -620,7 +661,7 @@ class GrandSlam:
                 clear = AESGCM(key).decrypt(encrypted[3:19], encrypted[19:], b"XYZ")
             except Exception:
                 raise AuthError("DeveloperTokenAuthentication") from None
-            t = dictionary(dictionary(parse(clear).get("t")).get(APP))
+            t = dictionary(dictionary(parse_stage(clear, "DeveloperToken").get("t")).get(APP))
             progress("Apple developer-service token decrypted and authenticated.")
             return Session(self.machine, adsid, opaque(t.get("token")))
         raise AuthError("AccountAuthorizationIncomplete")

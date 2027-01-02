@@ -165,3 +165,42 @@ The account envelope now derives HTTP headers and CPD from one native OTP/time s
 The host also checks native output, without rewriting it: a 60-byte machine ID and 28-byte GrandSlam format-5 OTP envelope with a 16-byte value and Windows platform trailer 2. A format mismatch fails closed with a nonsecret stage code before any account-init request. This verifies format only, not cryptographic validity or acceptance by Apple; actual output of the user's worker under this additional check remains to be observed.
 
 26 offline Python tests pass, including header/payload equality, correct app context, unchanged setup metadata, exactly one preflight request, and refusal to send invalid native envelopes (bad sizes, format versions, or other platform markers). No new packages, worker build, account login, live Apple request by the assistant, or CI run is required. Run at most one new Preflight with the same worker. If the result is still -20970, do not run SignIn or repeat the probe: the Windows route is still blocked and further changes need independent evidence, not serial substitution or repeated identity creation. Real sign-in, free-team authorization, signing and installation are not verified.
+
+## January 2, 2027 — account initialization accepted; 2FA response handling
+
+The user's real account-free init returned -80002 after the Windows request
+consistency correction. The subsequent real account init accepted the SRP
+challenge, and the user received a trusted-device notification/code after
+entering the password. The lab stopped with InvalidApplePlist before displaying
+the verification prompt. This is progress, but it does not demonstrate verified
+server proof, a completed login or free-team authorization.
+
+The former parser accepted only complete plist documents. The
+[apple-auth interoperability implementation](https://github.com/apple-auth/apple-auth/blob/main/src/client/authentication.cpp)
+documents decrypted SPD dictionary fragments without an enclosing plist.
+The revised host recognizes exactly one bounded XML dictionary fragment after
+the existing SRP M2 verification and AES-CBC/padding validation. It preserves
+normal XML and binary plist support, rejects duplicate keys and malformed or
+multiple-root fragments, and reports a fixed stage-specific parsing error rather
+than response contents. This is a likely explanation for the observed failure;
+the real response was not captured and the precise failing format remains
+unconfirmed until a new test.
+
+The 2FA state check now recognizes both outer and decrypted-session status,
+including a trusted-device action with a 200 outer status. A received code
+can be entered immediately in the hidden prompt without sending a second
+notification. Only if Apple explicitly requested the trusted-device action and
+no code arrived can the user enter REQUEST to initiate one notification;
+repeated requests, unsupported SMS/other actions, invalid codes, ambiguous
+verification responses and repeated challenges stop. The code is submitted
+only to the allowlisted Apple HTTPS validation endpoint, with explicit Apple
+success required before SRP reauthentication and read-only developer lookup.
+
+All 31 offline tests passed, including synthetic authenticated fragment and
+binary sessions, nested verification status, one optional notification,
+malformed fragments and bad server proofs. No real Apple request, credentials,
+CI workflow, dependency change, or Rust rebuild was used for this correction.
+Reuse the already verified worker and run SignIn once with the updated Python
+source. Use a new code from that attempt, not the code from a stopped session.
+Actual sign-in, verification, free provisioning, IPA signing and installation
+remain unverified. If the run stops, share only the sanitized stage code.
